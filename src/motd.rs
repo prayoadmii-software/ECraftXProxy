@@ -205,25 +205,209 @@ fn create_eagler_response(status: &Value, server_name: &str, has_icon: bool) -> 
 }
 
 fn append_component_text(component: &Value, out: &mut String) {
+    let mut current_style = Some(LegacyStyle::default());
+    append_component(component, LegacyStyle::default(), out, &mut current_style);
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct LegacyStyle {
+    color: Option<char>,
+    obfuscated: bool,
+    bold: bool,
+    strikethrough: bool,
+    underlined: bool,
+    italic: bool,
+}
+
+fn append_component(
+    component: &Value,
+    inherited_style: LegacyStyle,
+    out: &mut String,
+    current_style: &mut Option<LegacyStyle>,
+) {
     match component {
-        Value::String(text) => out.push_str(text),
+        Value::String(text) => append_styled_text(text, inherited_style, out, current_style),
         Value::Array(children) => {
             for child in children {
-                append_component_text(child, out);
+                append_component(child, inherited_style, out, current_style);
             }
         }
         Value::Object(object) => {
+            let style = component_style(object, inherited_style);
             if let Some(text) = object.get("text").and_then(Value::as_str) {
-                out.push_str(text);
+                append_styled_text(text, style, out, current_style);
             } else if let Some(translation) = object.get("translate").and_then(Value::as_str) {
-                out.push_str(translation);
+                append_styled_text(translation, style, out, current_style);
             }
             if let Some(children) = object.get("extra") {
-                append_component_text(children, out);
+                append_component(children, style, out, current_style);
             }
         }
         _ => {}
     }
+}
+
+fn component_style(object: &serde_json::Map<String, Value>, mut style: LegacyStyle) -> LegacyStyle {
+    if let Some(color) = object.get("color").and_then(Value::as_str) {
+        if color.eq_ignore_ascii_case("reset") {
+            style.color = None;
+        } else if let Some(color) = legacy_color(color) {
+            style.color = Some(color);
+        }
+    }
+    if let Some(value) = object.get("obfuscated").and_then(Value::as_bool) {
+        style.obfuscated = value;
+    }
+    if let Some(value) = object.get("bold").and_then(Value::as_bool) {
+        style.bold = value;
+    }
+    if let Some(value) = object.get("strikethrough").and_then(Value::as_bool) {
+        style.strikethrough = value;
+    }
+    if let Some(value) = object.get("underlined").and_then(Value::as_bool) {
+        style.underlined = value;
+    }
+    if let Some(value) = object.get("italic").and_then(Value::as_bool) {
+        style.italic = value;
+    }
+    style
+}
+
+fn append_styled_text(
+    text: &str,
+    style: LegacyStyle,
+    out: &mut String,
+    current_style: &mut Option<LegacyStyle>,
+) {
+    if *current_style != Some(style) {
+        write_legacy_style(style, out);
+        *current_style = Some(style);
+    }
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        out.push(character);
+        match character {
+            '§' => {
+                if let Some(code) = characters.next() {
+                    out.push(code);
+                    *current_style = apply_legacy_code(*current_style, code);
+                } else {
+                    *current_style = None;
+                }
+            }
+            '\n' => {
+                let line_style = current_style.unwrap_or(style);
+                if line_style != LegacyStyle::default() {
+                    write_legacy_style(line_style, out);
+                }
+                *current_style = Some(line_style);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn write_legacy_style(style: LegacyStyle, out: &mut String) {
+    out.push_str("§r");
+    if let Some(color) = style.color {
+        out.push('§');
+        out.push(color);
+    }
+    for (enabled, code) in [
+        (style.obfuscated, 'k'),
+        (style.bold, 'l'),
+        (style.strikethrough, 'm'),
+        (style.underlined, 'n'),
+        (style.italic, 'o'),
+    ] {
+        if enabled {
+            out.push('§');
+            out.push(code);
+        }
+    }
+}
+
+fn apply_legacy_code(style: Option<LegacyStyle>, code: char) -> Option<LegacyStyle> {
+    let mut style = style.unwrap_or_default();
+    match code.to_ascii_lowercase() {
+        color @ ('0'..='9' | 'a'..='f') => {
+            style = LegacyStyle {
+                color: Some(color),
+                ..LegacyStyle::default()
+            };
+        }
+        'k' => style.obfuscated = true,
+        'l' => style.bold = true,
+        'm' => style.strikethrough = true,
+        'n' => style.underlined = true,
+        'o' => style.italic = true,
+        'r' => style = LegacyStyle::default(),
+        _ => return None,
+    }
+    Some(style)
+}
+
+fn legacy_color(color: &str) -> Option<char> {
+    let color = color.to_ascii_lowercase();
+    let code = match color.as_str() {
+        "black" => Some('0'),
+        "dark_blue" => Some('1'),
+        "dark_green" => Some('2'),
+        "dark_aqua" => Some('3'),
+        "dark_red" => Some('4'),
+        "dark_purple" => Some('5'),
+        "gold" => Some('6'),
+        "gray" => Some('7'),
+        "dark_gray" => Some('8'),
+        "blue" => Some('9'),
+        "green" => Some('a'),
+        "aqua" => Some('b'),
+        "red" => Some('c'),
+        "light_purple" => Some('d'),
+        "yellow" => Some('e'),
+        "white" => Some('f'),
+        _ => None,
+    };
+    if code.is_some() {
+        return code;
+    }
+
+    let hex = color.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let rgb = (
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    );
+    const LEGACY_PALETTE: [(char, (u8, u8, u8)); 16] = [
+        ('0', (0, 0, 0)),
+        ('1', (0, 0, 170)),
+        ('2', (0, 170, 0)),
+        ('3', (0, 170, 170)),
+        ('4', (170, 0, 0)),
+        ('5', (170, 0, 170)),
+        ('6', (255, 170, 0)),
+        ('7', (170, 170, 170)),
+        ('8', (85, 85, 85)),
+        ('9', (85, 85, 255)),
+        ('a', (85, 255, 85)),
+        ('b', (85, 255, 255)),
+        ('c', (255, 85, 85)),
+        ('d', (255, 85, 255)),
+        ('e', (255, 255, 85)),
+        ('f', (255, 255, 255)),
+    ];
+    LEGACY_PALETTE
+        .iter()
+        .min_by_key(|(_, (red, green, blue))| {
+            let dr = i32::from(rgb.0) - i32::from(*red);
+            let dg = i32::from(rgb.1) - i32::from(*green);
+            let db = i32::from(rgb.2) - i32::from(*blue);
+            dr * dr + dg * dg + db * db
+        })
+        .map(|(code, _)| *code)
 }
 
 fn decode_favicon(value: Option<&Value>) -> Result<Option<Vec<u8>>> {
@@ -277,6 +461,52 @@ mod tests {
         assert_eq!(response["data"]["max"], 20);
         assert_eq!(response["data"]["players"], json!(["Alex", "Steve"]));
         assert_eq!(response["data"]["icon"], false);
+    }
+
+    #[test]
+    fn preserves_json_motd_colors_and_styles_as_legacy_codes() {
+        let description = json!({
+            "text": "Welcome ",
+            "color": "green",
+            "bold": true,
+            "extra": [
+                {"text": "players", "color": "#ff5555", "bold": false},
+                {"text": "!"}
+            ]
+        });
+        let mut motd = String::new();
+        append_component_text(&description, &mut motd);
+
+        assert_eq!(motd, "§r§a§lWelcome §r§cplayers§r§a§l!");
+    }
+
+    #[test]
+    fn preserves_legacy_motd_formatting_codes_in_text() {
+        let description = json!({
+            "text": "§cRed",
+            "extra": [{"text": " plain"}]
+        });
+        let mut motd = String::new();
+        append_component_text(&description, &mut motd);
+
+        assert_eq!(motd, "§cRed§r plain");
+    }
+
+    #[test]
+    fn carries_motd_styles_to_the_next_line() {
+        let description = json!({
+            "text": "First line\n",
+            "color": "green",
+            "bold": true,
+            "extra": [{"text": "Second line"}]
+        });
+        let mut motd = String::new();
+        append_component_text(&description, &mut motd);
+
+        assert_eq!(
+            motd.split('\n').collect::<Vec<_>>(),
+            ["§r§a§lFirst line", "§r§a§lSecond line"]
+        );
     }
 
     #[test]

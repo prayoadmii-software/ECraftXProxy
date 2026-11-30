@@ -60,6 +60,9 @@ ws://proxy.example.com:8081/26.3
 The backend must accept the selected Minecraft protocol directly or use a
 server-side version translator such as ViaVersion. Proxy protocol does not
 perform Minecraft version translation.
+For Minecraft 26.3, keep server-side packet inspection libraries current as
+well. PacketEvents added 26.3 support in [version 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0);
+older versions can reject valid 26.3 packets as unknown IDs.
 
 ```sh
 ./target/release/ecraftxproxy -c ./config.toml
