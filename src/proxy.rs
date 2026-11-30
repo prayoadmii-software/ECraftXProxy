@@ -1,5 +1,6 @@
 use crate::{
     config::Config,
+    motd,
     protocol::{
         self, BackendPacket, frame_client_packet, minecraft_cookie_response, minecraft_handshake,
         minecraft_login_acknowledged, minecraft_login_start, next_backend_packet, offline_uuid,
@@ -145,7 +146,7 @@ fn trusted_address(address: IpAddr, trusted_proxies: &[IpNet]) -> bool {
         .any(|network| network.contains(&address))
 }
 
-fn proxy_protocol_header(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
+pub(crate) fn proxy_protocol_header(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
     let source = normalize_socket_addr(source);
     let destination = normalize_socket_addr(destination);
     let line = match (source.ip(), destination.ip()) {
@@ -174,6 +175,7 @@ async fn handle_connection(
 ) {
     let mut phase = Phase::ClientHandshake;
     let mut selected_protocol = None;
+    let mut selected_eagler_protocol = None;
     let mut backend_reader: Option<OwnedReadHalf> = None;
     let mut backend_writer: Option<OwnedWriteHalf> = None;
     let mut backend_buffer = Vec::new();
@@ -205,16 +207,20 @@ async fn handle_connection(
                                         warn!(%client, %error, "unsupported client protocol");
                                         let _ = send_binary(
                                             &mut websocket,
-                                            server_error("No compatible Minecraft protocol"),
+                                            server_error("No compatible Minecraft protocol", None),
                                         )
                                         .await;
                                         break;
                                     }
                                 };
-                                selected_protocol = Some(protocol);
+                                selected_protocol = Some(protocol.minecraft);
+                                selected_eagler_protocol = Some(protocol.eagler);
                                 if send_binary(
                                     &mut websocket,
-                                    protocol::server_version_response(protocol),
+                                    protocol::server_version_response(
+                                        protocol.minecraft,
+                                        protocol.eagler,
+                                    ),
                                 )
                                 .await
                                 .is_err()
@@ -227,13 +233,19 @@ async fn handle_connection(
                                 let Some(minecraft_protocol) = selected_protocol else {
                                     break;
                                 };
-                                let username = match parse_login_request(payload) {
+                                let Some(eagler_protocol) = selected_eagler_protocol else {
+                                    break;
+                                };
+                                let username = match parse_login_request(payload, eagler_protocol) {
                                     Ok(username) => username,
                                     Err(error) => {
                                         warn!(%client, %error, "invalid Eaglercraft login request");
                                         let _ = send_binary(
                                             &mut websocket,
-                                            server_error("Invalid login request"),
+                                            server_error(
+                                                "Invalid login request",
+                                                Some(eagler_protocol),
+                                            ),
                                         )
                                         .await;
                                         break;
@@ -241,7 +253,11 @@ async fn handle_connection(
                                 };
                                 if send_binary(
                                     &mut websocket,
-                                    server_allow_login(&username, offline_uuid(&username)),
+                                    server_allow_login(
+                                        &username,
+                                        offline_uuid(&username),
+                                        eagler_protocol,
+                                    ),
                                 )
                                 .await
                                 .is_err()
@@ -267,7 +283,10 @@ async fn handle_connection(
                                         warn!(%client, %error, "failed to connect to Minecraft backend");
                                         let _ = send_binary(
                                             &mut websocket,
-                                            server_error("Backend unavailable"),
+                                            server_error(
+                                                "Backend unavailable",
+                                                Some(eagler_protocol),
+                                            ),
                                         )
                                         .await;
                                         break;
@@ -301,8 +320,48 @@ async fn handle_connection(
                     }
                     Message::Close(_) => break,
                     Message::Pong(_) => {}
-                    Message::Text(_) => {
-                        debug!(%client, "ignoring text WebSocket message");
+                    Message::Text(text) => {
+                        if phase != Phase::ClientHandshake {
+                            debug!(%client, "ignoring text WebSocket message during gameplay");
+                            continue;
+                        }
+                        let Some(accept) = parse_motd_accept(text.as_str()) else {
+                            debug!(%client, "ignoring unknown text WebSocket query");
+                            break;
+                        };
+                        let motd_protocol = if configured_protocol == -1 {
+                            777
+                        } else {
+                            configured_protocol as u16
+                        };
+                        match motd::query_backend(
+                            &state.config,
+                            client,
+                            proxy_destination,
+                            motd_protocol,
+                            accept,
+                        )
+                        .await
+                        {
+                            Ok((response, icon)) => {
+                                if websocket
+                                    .send(Message::Text(response.into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                if let Some(icon) = icon
+                                    && websocket.send(Message::Binary(icon.into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                warn!(%client, %error, "failed to query Minecraft backend MOTD");
+                            }
+                        }
+                        break 'session;
                     }
                 }
             }
@@ -363,9 +422,10 @@ async fn handle_connection(
                                 }
                                 Err(error) => {
                                     warn!(%client, %error, "Minecraft backend login failed");
+                                    let eagler_protocol = selected_eagler_protocol;
                                     let _ = send_binary(
                                         &mut websocket,
-                                        server_error("Backend login failed"),
+                                        server_error("Backend login failed", eagler_protocol),
                                     )
                                     .await;
                                     break 'session;
@@ -387,6 +447,21 @@ async fn handle_connection(
         }
     }
     let _ = websocket.close().await;
+}
+
+fn parse_motd_accept(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let prefix = text.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("Accept:") {
+        return None;
+    }
+    let accept = text.get(7..)?.trim();
+    let lower = accept.to_ascii_lowercase();
+    if lower == "motd" || lower.starts_with("motd.") {
+        Some(accept)
+    } else {
+        None
+    }
 }
 
 enum BackendLoginEvent {
@@ -545,6 +620,16 @@ mod tests {
         assert!(resolve_client("127.0.0.1:1".parse().unwrap(), &headers, &config).is_err());
     }
 
+    #[test]
+    fn recognizes_motd_accept_queries_case_insensitively() {
+        assert_eq!(parse_motd_accept("Accept: MOTD"), Some("MOTD"));
+        assert_eq!(
+            parse_motd_accept("accept: motd.noicon"),
+            Some("motd.noicon")
+        );
+        assert_eq!(parse_motd_accept("Accept: other"), None);
+    }
+
     #[tokio::test]
     async fn bridges_eagler_login_and_minecraft_play_packets() {
         let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -622,12 +707,10 @@ mod tests {
             .await
             .unwrap();
         let version = websocket.next().await.unwrap().unwrap().into_data();
-        assert_eq!(&version[..5], &[0x02, 0, 3, 3, 8]);
+        assert_eq!(&version[..5], &[0x02, 0, 5, 3, 8]);
 
         websocket
-            .send(ClientMessage::Binary(
-                vec![0x04, 6, b'P', b'l', b'a', b'y', b'e', b'r'].into(),
-            ))
+            .send(ClientMessage::Binary(client_login_packet("Player").into()))
             .await
             .unwrap();
         let allow = websocket.next().await.unwrap().unwrap().into_data();
@@ -685,5 +768,103 @@ mod tests {
         }
         packet.extend_from_slice(&[0, 0]);
         packet
+    }
+
+    fn client_login_packet(username: &str) -> Vec<u8> {
+        let mut packet = vec![0x04];
+        for value in [username, "default"] {
+            packet.push(value.len() as u8);
+            packet.extend_from_slice(value.as_bytes());
+        }
+        packet.extend_from_slice(&[0, 0, 0, 0, 0]);
+        packet
+    }
+
+    #[tokio::test]
+    async fn answers_eagler_motd_from_minecraft_backend() {
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            let (mut backend, _) = backend_listener.accept().await.unwrap();
+            let mut proxy_header = Vec::new();
+            loop {
+                let mut byte = [0];
+                backend.read_exact(&mut byte).await.unwrap();
+                proxy_header.push(byte[0]);
+                if proxy_header.ends_with(b"\r\n") {
+                    break;
+                }
+            }
+            let status_handshake = read_frame(&mut backend).await;
+            assert_eq!(status_handshake[0], 0);
+            assert_eq!(read_varint_from(&status_handshake[1..]).0, 777);
+            assert_eq!(
+                status_handshake[status_handshake.len() - 1],
+                1,
+                "Minecraft handshake must enter status state"
+            );
+            assert_eq!(read_frame(&mut backend).await, [0]);
+
+            let status = serde_json::json!({
+                "description": {
+                    "text": "Welcome ",
+                    "extra": [{"text": "players"}, {"text": "\nHave fun"}]
+                },
+                "players": {
+                    "online": 2,
+                    "max": 30,
+                    "sample": [{"name": "Alex"}]
+                }
+            })
+            .to_string();
+            let mut packet = vec![0];
+            crate::protocol::write_varint(&mut packet, status.len() as i32);
+            packet.extend_from_slice(status.as_bytes());
+            backend.write_all(&frame_packet(packet)).await.unwrap();
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let config = Arc::new(Config {
+            listen_addr: proxy_addr.to_string(),
+            backend_addr: backend_addr.to_string(),
+            proxy_destination: Some(proxy_addr),
+            trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+            ..Config::default()
+        });
+        let app = router(config, proxy_addr);
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (mut websocket, _) = connect_async(format!("ws://{proxy_addr}/")).await.unwrap();
+        websocket
+            .send(ClientMessage::Text("Accept: MOTD".into()))
+            .await
+            .unwrap();
+        let response = websocket
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["type"], "motd");
+        assert_eq!(
+            response["data"]["motd"],
+            serde_json::json!(["Welcome players", "Have fun"])
+        );
+        assert_eq!(response["data"]["online"], 2);
+        assert_eq!(response["data"]["max"], 30);
+        assert_eq!(response["data"]["players"], serde_json::json!(["Alex"]));
+
+        backend_task.await.unwrap();
+        proxy_task.abort();
     }
 }

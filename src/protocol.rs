@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use md5::{Digest, Md5};
+use serde_json::Value;
 use std::io::{Read, Write};
 use uuid::Uuid;
 
@@ -13,72 +14,133 @@ pub struct BackendPacket {
     pub data: Vec<u8>,
 }
 
-pub fn parse_client_protocol(payload: &[u8], configured_protocol: i32) -> Result<u16> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NegotiatedProtocol {
+    pub minecraft: u16,
+    pub eagler: u16,
+}
+
+pub fn parse_client_protocol(
+    payload: &[u8],
+    configured_protocol: i32,
+) -> Result<NegotiatedProtocol> {
     let mut cursor = Cursor::new(payload);
-    if cursor.read_u8()? != 0x01 || cursor.read_u8()? != 0x02 {
+    if cursor.read_u8()? != 0x01 {
         bail!("unexpected Eaglercraft version packet");
     }
 
-    let handshake_count = cursor.read_u16()? as usize;
-    if handshake_count == 0 || handshake_count > 16 {
-        bail!("invalid Eagler handshake protocol list");
-    }
-    let mut supports_handshake_v3 = false;
-    for _ in 0..handshake_count {
-        supports_handshake_v3 |= cursor.read_u16()? == 3;
-    }
-    if !supports_handshake_v3 {
-        bail!("client does not support Eagler handshake protocol 3");
-    }
+    let handshake_packet_version = cursor.read_u8()?;
+    let (eagler, minecraft_protocols) = match handshake_packet_version {
+        0x01 => {
+            let protocol = cursor.read_u8()? as u16;
+            let _brand = cursor.read_ascii_string()?;
+            let _version = cursor.read_ascii_string()?;
+            cursor.finish()?;
+            (1, vec![protocol])
+        }
+        0x02 => {
+            let handshake_count = cursor.read_u16()? as usize;
+            if handshake_count == 0 || handshake_count > 16 {
+                bail!("invalid Eagler handshake protocol list");
+            }
+            let mut supported_handshakes = Vec::with_capacity(handshake_count);
+            for _ in 0..handshake_count {
+                let version = cursor.read_u16()?;
+                if (1..=5).contains(&version) {
+                    supported_handshakes.push(version);
+                }
+            }
+            let eagler = supported_handshakes
+                .into_iter()
+                .max()
+                .context("client does not support Eagler handshake protocols 1 through 5")?;
 
-    let minecraft_count = cursor.read_u16()? as usize;
-    if minecraft_count == 0 || minecraft_count > 16 {
-        bail!("invalid Minecraft protocol list");
-    }
-    let mut minecraft_protocols = Vec::with_capacity(minecraft_count);
-    for _ in 0..minecraft_count {
-        minecraft_protocols.push(cursor.read_u16()?);
-    }
-    let _brand = cursor.read_ascii_string()?;
-    let _version = cursor.read_ascii_string()?;
-    let _client_auth = cursor.read_bool()?;
-    let _auth_username = cursor.read_ascii_string()?;
-    cursor.finish()?;
+            let minecraft_count = cursor.read_u16()? as usize;
+            if minecraft_count == 0 || minecraft_count > 16 {
+                bail!("invalid Minecraft protocol list");
+            }
+            let mut minecraft_protocols = Vec::with_capacity(minecraft_count);
+            for _ in 0..minecraft_count {
+                minecraft_protocols.push(cursor.read_u16()?);
+            }
+            let _brand = cursor.read_ascii_string()?;
+            let _version = cursor.read_ascii_string()?;
+            let _client_auth = cursor.read_bool()?;
+            let _auth_username = cursor.read_ascii_string()?;
+            cursor.finish()?;
+            (eagler, minecraft_protocols)
+        }
+        _ => bail!("unsupported Eaglercraft version packet"),
+    };
 
     let selected = if configured_protocol == -1 {
         minecraft_protocols.into_iter().max()
     } else {
         let configured = configured_protocol as u16;
-        minecraft_protocols
-            .into_iter()
-            .find(|protocol| *protocol == configured)
+        minecraft_protocols.into_iter().find(|protocol| {
+            *protocol == configured && (eagler != 1 || configured_protocol <= u8::MAX as i32)
+        })
     };
-    selected.context("no supported Minecraft protocol was offered by the client")
+    Ok(NegotiatedProtocol {
+        minecraft: selected.context("no supported Minecraft protocol was offered by the client")?,
+        eagler,
+    })
 }
 
-pub fn server_version_response(minecraft_protocol: u16) -> Vec<u8> {
-    let mut out = vec![0x02, 0x00, 0x03];
-    out.extend_from_slice(&minecraft_protocol.to_be_bytes());
-    write_ascii_string(&mut out, "ECraftXProxy");
-    write_ascii_string(&mut out, "1.0");
+pub fn server_version_response(minecraft_protocol: u16, eagler_protocol: u16) -> Vec<u8> {
+    let mut out = vec![0x02];
+    if eagler_protocol == 1 {
+        out.push(1);
+        write_ascii_string(&mut out, "ECraftXProxy");
+        write_ascii_string(&mut out, "1.0");
+    } else {
+        out.extend_from_slice(&eagler_protocol.to_be_bytes());
+        out.extend_from_slice(&minecraft_protocol.to_be_bytes());
+        write_ascii_string(&mut out, "ECraftXProxy");
+        write_ascii_string(&mut out, "1.0");
+    }
     out.extend_from_slice(&[0x00, 0x00, 0x00]);
+    if eagler_protocol >= 5 {
+        out.push(0);
+    }
     out
 }
 
-pub fn parse_login_request(payload: &[u8]) -> Result<String> {
-    if payload.first() != Some(&0x04) {
+pub fn parse_login_request(payload: &[u8], eagler_protocol: u16) -> Result<String> {
+    let mut cursor = Cursor::new(payload);
+    if cursor.read_u8()? != 0x04 {
         bail!("expected an Eaglercraft login request");
     }
-    let name_length = *payload.get(1).context("truncated login request")? as usize;
-    let name_end = 2usize
-        .checked_add(name_length)
-        .context("username length overflow")?;
-    let username = std::str::from_utf8(
-        payload
-            .get(2..name_end)
-            .context("truncated username in login request")?,
-    )
-    .context("username is not UTF-8")?;
+    let username = cursor.read_ascii_string()?;
+    let _requested_server = cursor.read_ascii_string()?;
+    let password_length = cursor.read_u8()? as usize;
+    cursor.skip(password_length)?;
+    if eagler_protocol >= 4 {
+        let cookies_enabled = cursor.read_bool()?;
+        let cookie_length = cursor.read_u8()? as usize;
+        if cookies_enabled {
+            cursor.skip(cookie_length)?;
+        } else if cookie_length != 0 {
+            bail!("disabled Eaglercraft login cookies have nonzero length");
+        }
+    }
+    if eagler_protocol >= 5 {
+        let capabilities = cursor.read_varint()?;
+        let capability_count = (capabilities as u32).count_ones();
+        for _ in 0..capability_count {
+            cursor.read_varint()?;
+        }
+        let extended_count = cursor.read_u8()?;
+        if extended_count > 32 {
+            bail!("too many extended Eaglercraft capabilities");
+        }
+        for _ in 0..extended_count {
+            cursor.skip(16)?;
+            cursor.read_varint()?;
+        }
+    }
+    cursor.finish()?;
+
     if username.is_empty()
         || username.len() > 16
         || !username
@@ -97,10 +159,13 @@ pub fn offline_uuid(username: &str) -> Uuid {
     Uuid::from_bytes(digest.into())
 }
 
-pub fn server_allow_login(username: &str, uuid: Uuid) -> Vec<u8> {
+pub fn server_allow_login(username: &str, uuid: Uuid, eagler_protocol: u16) -> Vec<u8> {
     let mut out = vec![0x05, username.len() as u8];
     out.extend_from_slice(username.as_bytes());
     out.extend_from_slice(uuid.as_bytes());
+    if eagler_protocol >= 5 {
+        out.extend_from_slice(&[0, 0]);
+    }
     out
 }
 
@@ -108,22 +173,50 @@ pub fn server_finish_login() -> Vec<u8> {
     vec![0x09]
 }
 
-pub fn server_error(message: &str) -> Vec<u8> {
+pub fn server_error(message: &str, eagler_protocol: Option<u16>) -> Vec<u8> {
     let bytes = message.as_bytes();
-    let length = bytes.len().min(u16::MAX as usize);
+    let extended_length = eagler_protocol == Some(3);
+    let length = bytes.len().min(if extended_length {
+        u16::MAX as usize
+    } else {
+        u8::MAX as usize
+    });
     let mut out = vec![0xff, 0x08];
-    out.extend_from_slice(&(length as u16).to_be_bytes());
+    if extended_length {
+        out.extend_from_slice(&(length as u16).to_be_bytes());
+    } else {
+        out.push(length as u8);
+    }
     out.extend_from_slice(&bytes[..length]);
     out
 }
 
 pub fn minecraft_handshake(protocol: u16, host: &str, port: u16) -> Vec<u8> {
+    minecraft_handshake_state(protocol, host, port, 2)
+}
+
+pub fn minecraft_status_handshake(protocol: u16, host: &str, port: u16) -> Vec<u8> {
+    minecraft_handshake_state(protocol, host, port, 1)
+}
+
+fn minecraft_handshake_state(protocol: u16, host: &str, port: u16, next_state: i32) -> Vec<u8> {
     let mut packet = vec![0x00];
     write_varint(&mut packet, i32::from(protocol));
     write_mc_string(&mut packet, host);
     packet.extend_from_slice(&port.to_be_bytes());
-    write_varint(&mut packet, 2);
+    write_varint(&mut packet, next_state);
     frame_packet(packet)
+}
+
+pub fn minecraft_status_request() -> Vec<u8> {
+    frame_packet(vec![0x00])
+}
+
+pub fn parse_status_response(body: &[u8]) -> Result<Value> {
+    let mut cursor = Cursor::new(body);
+    let status_json = cursor.read_mc_string(MAX_PACKET_SIZE)?;
+    cursor.finish()?;
+    Ok(serde_json::from_str(&status_json)?)
 }
 
 pub fn minecraft_login_start(protocol: u16, username: &str) -> Vec<u8> {
@@ -326,6 +419,47 @@ impl<'a> Cursor<'a> {
         Ok(std::str::from_utf8(bytes)?.to_owned())
     }
 
+    fn read_mc_string(&mut self, max_length: usize) -> Result<String> {
+        let length = self.read_varint()?;
+        if length < 0 || length as usize > max_length {
+            bail!("invalid Minecraft string length");
+        }
+        let end = self
+            .offset
+            .checked_add(length as usize)
+            .context("Minecraft string length overflow")?;
+        let bytes = self
+            .data
+            .get(self.offset..end)
+            .context("truncated Minecraft string")?;
+        self.offset = end;
+        Ok(std::str::from_utf8(bytes)?.to_owned())
+    }
+
+    fn read_varint(&mut self) -> Result<i32> {
+        let mut result = 0u32;
+        for index in 0..5 {
+            let byte = self.read_u8()?;
+            result |= ((byte & 0x7f) as u32) << (index * 7);
+            if byte & 0x80 == 0 {
+                return Ok(result as i32);
+            }
+        }
+        bail!("VarInt is longer than five bytes")
+    }
+
+    fn skip(&mut self, length: usize) -> Result<()> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .context("packet length overflow")?;
+        if end > self.data.len() {
+            bail!("truncated Eaglercraft packet");
+        }
+        self.offset = end;
+        Ok(())
+    }
+
     fn finish(&self) -> Result<()> {
         if self.offset != self.data.len() {
             bail!("unexpected trailing bytes in Eaglercraft version packet");
@@ -366,15 +500,30 @@ mod tests {
 
     #[test]
     fn response_negotiates_the_configured_protocol() {
-        assert_eq!(&server_version_response(777)[..5], &[0x02, 0, 3, 3, 9]);
-        assert_eq!(&server_version_response(776)[..5], &[0x02, 0, 3, 3, 8]);
+        assert_eq!(&server_version_response(777, 5)[..5], &[0x02, 0, 5, 3, 9]);
+        for eagler_protocol in [2, 3, 4] {
+            let response = server_version_response(776, eagler_protocol);
+            assert_eq!(&response[..5], &[0x02, 0, eagler_protocol as u8, 3, 8]);
+            assert_eq!(response.len(), server_version_response(776, 3).len());
+        }
+        assert_eq!(&server_version_response(776, 3)[..5], &[0x02, 0, 3, 3, 8]);
+        assert_eq!(server_version_response(777, 5).last(), Some(&0));
+        assert_eq!(server_version_response(47, 1)[..2], [0x02, 1]);
+        assert_eq!(
+            server_error("bad", Some(3)),
+            [0xff, 0x08, 0, 3, b'b', b'a', b'd']
+        );
+        assert_eq!(
+            server_error("bad", Some(5)),
+            [0xff, 0x08, 3, b'b', b'a', b'd']
+        );
     }
 
     #[test]
     fn auto_protocol_uses_highest_client_protocol_and_config_can_pin_one() {
         let mut hello = vec![0x01, 0x02];
-        hello.extend_from_slice(&3u16.to_be_bytes());
-        for version in [3u16, 4, 5] {
+        hello.extend_from_slice(&5u16.to_be_bytes());
+        for version in [1u16, 2, 3, 4, 5] {
             hello.extend_from_slice(&version.to_be_bytes());
         }
         hello.extend_from_slice(&2u16.to_be_bytes());
@@ -385,18 +534,66 @@ mod tests {
         write_ascii_string(&mut hello, "26.3");
         hello.extend_from_slice(&[0, 0]);
 
-        assert_eq!(parse_client_protocol(&hello, -1).unwrap(), 777);
-        assert_eq!(parse_client_protocol(&hello, 776).unwrap(), 776);
+        assert_eq!(
+            parse_client_protocol(&hello, -1).unwrap(),
+            NegotiatedProtocol {
+                minecraft: 777,
+                eagler: 5
+            }
+        );
+        assert_eq!(parse_client_protocol(&hello, 776).unwrap().minecraft, 776);
         assert!(parse_client_protocol(&hello, 47).is_err());
     }
 
     #[test]
-    fn parses_eagler_login_username() {
+    fn supports_legacy_handshake_version_one() {
+        let mut hello = vec![0x01, 0x01, 47];
+        write_ascii_string(&mut hello, "Eaglercraft");
+        write_ascii_string(&mut hello, "1.8");
         assert_eq!(
-            parse_login_request(&[0x04, 6, b'P', b'l', b'a', b'y', b'e', b'r']).unwrap(),
-            "Player"
+            parse_client_protocol(&hello, -1).unwrap(),
+            NegotiatedProtocol {
+                minecraft: 47,
+                eagler: 1
+            }
         );
-        assert!(parse_login_request(&[0x04, 1, b'!']).is_err());
+    }
+
+    #[test]
+    fn parses_login_requests_for_all_handshake_versions() {
+        for eagler_protocol in 1..=5 {
+            let mut request = vec![0x04];
+            write_ascii_string(&mut request, "Player");
+            write_ascii_string(&mut request, "default");
+            request.push(0);
+            if eagler_protocol >= 4 {
+                request.extend_from_slice(&[0, 0]);
+            }
+            if eagler_protocol >= 5 {
+                request.extend_from_slice(&[0, 0]);
+            }
+            assert_eq!(
+                parse_login_request(&request, eagler_protocol).unwrap(),
+                "Player"
+            );
+        }
+
+        let mut invalid_username = vec![0x04];
+        write_ascii_string(&mut invalid_username, "!");
+        write_ascii_string(&mut invalid_username, "default");
+        invalid_username.push(0);
+        assert!(parse_login_request(&invalid_username, 1).is_err());
+    }
+
+    #[test]
+    fn parses_vanilla_server_status_json() {
+        let json = br#"{"description":"Hello","players":{"online":2,"max":10}}"#;
+        let mut packet = Vec::new();
+        write_varint(&mut packet, json.len() as i32);
+        packet.extend_from_slice(json);
+        let parsed = parse_status_response(&packet).unwrap();
+        assert_eq!(parsed["description"], "Hello");
+        assert_eq!(parsed["players"]["online"], 2);
     }
 
     #[test]

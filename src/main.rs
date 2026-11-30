@@ -1,4 +1,5 @@
 mod config;
+mod motd;
 mod protocol;
 mod proxy;
 

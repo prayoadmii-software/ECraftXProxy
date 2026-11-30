@@ -1,25 +1,29 @@
 # ECraftXProxy
 
-ECraftXProxy is a standalone Rust WebSocket-to-Minecraft proxy for Eaglercraft
-26.2 and 26.3. It translates the Eaglercraft WebSocket login flow to a Minecraft
-TCP login and can send the player's real IP using the HAProxy PROXY protocol.
+ECraftXProxy is a standalone Rust WebSocket-to-Minecraft proxy. It supports
+Eagler handshake generations 1 through 5, including Eaglercraft 26.2 and 26.3.
+It translates the Eaglercraft WebSocket login flow to a Minecraft TCP login and
+can send the player's real IP using the HAProxy PROXY protocol.
 
 ## V1 support
 
-- Eaglercraft 26.2 (Minecraft protocol 776) and 26.3 (protocol 777).
+- Eagler handshake generations 1 through 5, including Eaglercraft 26.2
+  (Minecraft protocol 776) and 26.3 (protocol 777).
 - Automatic selection of the highest Minecraft protocol advertised by the client
   (`minecraft_protocol = -1`), or an optional explicit protocol override.
 - Minecraft packet framing and compression during login and play.
 - Minecraft login cookies are answered with empty cookies.
 - Offline-mode backends. Online-mode encryption is not supported.
 - HTTP WebSocket upgrade on `/`.
+- Eagler MOTD queries are answered using the backend's Minecraft status, player
+  counts, sample names, and server icon.
 - HAProxy PROXY protocol v1 to the backend.
 - `CF-Connecting-IP` support, restricted to configured trusted proxy addresses.
 
 The automatic option selects a protocol number advertised by the client; it does
-not translate Minecraft versions. Other Eaglercraft handshake generations,
+not translate Minecraft versions. Eaglercraft 1.5's separate rewind transport,
 online-mode encryption, TLS termination, and HTTP hosting are not included in
-V1. Eaglercraft 1.5 and a 1.5-to-1.8 translator are not included.
+V1.
 
 ## Initialize configuration
 
