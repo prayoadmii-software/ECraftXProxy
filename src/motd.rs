@@ -60,8 +60,11 @@ pub async fn query_backend(
     .context("Minecraft backend status query timed out")?;
     response.with_context(|| {
         format!(
-            "status query to backend {} failed (Minecraft protocol {}, HAProxy PROXY protocol {})",
-            config.backend_addr, minecraft_protocol, config.proxy_protocol
+            "status query to backend {} failed (Minecraft protocol {}, HAProxy PROXY protocol enabled={}, version={:?})",
+            config.backend_addr,
+            minecraft_protocol,
+            config.proxy_protocol,
+            config.proxy_protocol_version
         )
     })
 }
@@ -83,7 +86,11 @@ async fn query_backend_inner(
 
     if config.proxy_protocol {
         stream
-            .write_all(&proxy_protocol_header(client, proxy_destination))
+            .write_all(&proxy_protocol_header(
+                client,
+                proxy_destination,
+                config.proxy_protocol_version,
+            ))
             .await
             .context("failed to write HAProxy PROXY header for status query")?;
     }

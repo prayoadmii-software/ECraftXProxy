@@ -1,5 +1,5 @@
 use crate::{
-    config::Config,
+    config::{Config, ProxyProtocolVersion},
     motd,
     protocol::{
         self, BackendPacket, frame_client_packet, minecraft_cookie_response, minecraft_handshake,
@@ -119,7 +119,7 @@ fn resolve_client(remote: SocketAddr, headers: &HeaderMap, config: &Config) -> R
         .context("CF-Connecting-IP is not valid ASCII")?
         .parse::<IpAddr>()
         .context("CF-Connecting-IP must contain one IP address")?;
-    Ok(SocketAddr::new(ip, 0))
+    Ok(SocketAddr::new(ip, remote.port()))
 }
 
 fn normalize_socket_addr(address: SocketAddr) -> SocketAddr {
@@ -146,23 +146,62 @@ fn trusted_address(address: IpAddr, trusted_proxies: &[IpNet]) -> bool {
         .any(|network| network.contains(&address))
 }
 
-pub(crate) fn proxy_protocol_header(source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
+pub(crate) fn proxy_protocol_header(
+    source: SocketAddr,
+    destination: SocketAddr,
+    version: ProxyProtocolVersion,
+) -> Vec<u8> {
     let source = normalize_socket_addr(source);
-    let destination = normalize_socket_addr(destination);
-    let line = match (source.ip(), destination.ip()) {
-        (IpAddr::V4(source_ip), IpAddr::V4(destination_ip)) => format!(
+    let mut destination = normalize_socket_addr(destination);
+    if source.is_ipv4() != destination.is_ipv4() {
+        destination = match source.ip() {
+            IpAddr::V4(_) => SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                destination.port(),
+            ),
+            IpAddr::V6(_) => SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                destination.port(),
+            ),
+        };
+    }
+    match (version, source.ip(), destination.ip()) {
+        (ProxyProtocolVersion::V1, IpAddr::V4(source_ip), IpAddr::V4(destination_ip)) => format!(
             "PROXY TCP4 {source_ip} {destination_ip} {} {}\r\n",
             source.port(),
             destination.port()
-        ),
-        (IpAddr::V6(source_ip), IpAddr::V6(destination_ip)) => format!(
+        )
+        .into_bytes(),
+        (ProxyProtocolVersion::V1, IpAddr::V6(source_ip), IpAddr::V6(destination_ip)) => format!(
             "PROXY TCP6 {source_ip} {destination_ip} {} {}\r\n",
             source.port(),
             destination.port()
-        ),
-        _ => "PROXY UNKNOWN\r\n".to_owned(),
-    };
-    line.into_bytes()
+        )
+        .into_bytes(),
+        (_, IpAddr::V4(source_ip), IpAddr::V4(destination_ip)) => {
+            let mut header = vec![
+                0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21, 0x11,
+                0x00, 0x0c,
+            ];
+            header.extend_from_slice(&source_ip.octets());
+            header.extend_from_slice(&destination_ip.octets());
+            header.extend_from_slice(&source.port().to_be_bytes());
+            header.extend_from_slice(&destination.port().to_be_bytes());
+            header
+        }
+        (_, IpAddr::V6(source_ip), IpAddr::V6(destination_ip)) => {
+            let mut header = vec![
+                0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21, 0x21,
+                0x00, 0x24,
+            ];
+            header.extend_from_slice(&source_ip.octets());
+            header.extend_from_slice(&destination_ip.octets());
+            header.extend_from_slice(&source.port().to_be_bytes());
+            header.extend_from_slice(&destination.port().to_be_bytes());
+            header
+        }
+        _ => unreachable!("PROXY protocol address families were normalized"),
+    }
 }
 
 async fn handle_connection(
@@ -176,6 +215,7 @@ async fn handle_connection(
     let mut phase = Phase::ClientHandshake;
     let mut selected_protocol = None;
     let mut selected_eagler_protocol = None;
+    let mut selected_auth_username = None;
     let mut backend_reader: Option<OwnedReadHalf> = None;
     let mut backend_writer: Option<OwnedWriteHalf> = None;
     let mut backend_buffer = Vec::new();
@@ -216,13 +256,16 @@ async fn handle_connection(
                                         break;
                                     }
                                 };
-                                selected_protocol = Some(protocol.minecraft);
-                                selected_eagler_protocol = Some(protocol.eagler);
+                                let minecraft_protocol = protocol.minecraft;
+                                let eagler_protocol = protocol.eagler;
+                                selected_protocol = Some(minecraft_protocol);
+                                selected_eagler_protocol = Some(eagler_protocol);
+                                selected_auth_username = protocol.auth_username;
                                 if send_binary(
                                     &mut websocket,
                                     protocol::server_version_response(
-                                        protocol.minecraft,
-                                        protocol.eagler,
+                                        minecraft_protocol,
+                                        eagler_protocol,
                                     ),
                                 )
                                 .await
@@ -239,7 +282,11 @@ async fn handle_connection(
                                 let Some(eagler_protocol) = selected_eagler_protocol else {
                                     break;
                                 };
-                                let username = match parse_login_request(payload, eagler_protocol) {
+                                let username = match parse_login_request(
+                                    payload,
+                                    eagler_protocol,
+                                    selected_auth_username.as_deref(),
+                                ) {
                                     Ok(username) => username,
                                     Err(error) => {
                                         warn!(%client, %error, "invalid Eaglercraft login request");
@@ -361,7 +408,7 @@ async fn handle_connection(
                                 }
                             }
                             Err(error) => {
-                                warn!(%client, %error, "failed to query Minecraft backend MOTD");
+                                warn!(%client, error = ?error, "failed to query Minecraft backend MOTD");
                             }
                         }
                         break 'session;
@@ -532,7 +579,11 @@ async fn connect_backend(
 
     if state.config.proxy_protocol {
         writer
-            .write_all(&proxy_protocol_header(client, proxy_destination))
+            .write_all(&proxy_protocol_header(
+                client,
+                proxy_destination,
+                state.config.proxy_protocol_version,
+            ))
             .await
             .context("failed to write HAProxy PROXY header")?;
     }
@@ -575,21 +626,46 @@ mod tests {
         let source = "192.0.2.1:43210".parse().unwrap();
         let destination = "198.51.100.4:8081".parse().unwrap();
         assert_eq!(
-            proxy_protocol_header(source, destination),
+            proxy_protocol_header(source, destination, ProxyProtocolVersion::V1),
             b"PROXY TCP4 192.0.2.1 198.51.100.4 43210 8081\r\n"
+        );
+
+        let header = proxy_protocol_header(source, destination, ProxyProtocolVersion::V2);
+        assert_eq!(
+            &header[..16],
+            &[
+                0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a, 0x21, 0x11,
+                0, 12
+            ]
+        );
+        assert_eq!(header.len(), 28);
+        assert_eq!(&header[24..], &[0xa8, 0xca, 0x1f, 0x91]);
+
+        let source = "[2001:db8::1]:43210".parse().unwrap();
+        let destination = "0.0.0.0:8081".parse().unwrap();
+        assert_eq!(
+            proxy_protocol_header(source, destination, ProxyProtocolVersion::V1),
+            b"PROXY TCP6 2001:db8::1 :: 43210 8081\r\n"
+        );
+
+        let source = "192.0.2.1:43210".parse().unwrap();
+        let destination = "[::]:8081".parse().unwrap();
+        assert_eq!(
+            proxy_protocol_header(source, destination, ProxyProtocolVersion::V1),
+            b"PROXY TCP4 192.0.2.1 0.0.0.0 43210 8081\r\n"
         );
 
         let source = "[2001:db8::1]:43210".parse().unwrap();
         let destination = "[2001:db8::2]:8081".parse().unwrap();
         assert_eq!(
-            proxy_protocol_header(source, destination),
+            proxy_protocol_header(source, destination, ProxyProtocolVersion::V1),
             b"PROXY TCP6 2001:db8::1 2001:db8::2 43210 8081\r\n"
         );
 
         let source = "[::ffff:192.0.2.1]:43210".parse().unwrap();
         let destination = "198.51.100.4:8081".parse().unwrap();
         assert_eq!(
-            proxy_protocol_header(source, destination),
+            proxy_protocol_header(source, destination, ProxyProtocolVersion::V1),
             b"PROXY TCP4 192.0.2.1 198.51.100.4 43210 8081\r\n"
         );
     }
@@ -604,7 +680,7 @@ mod tests {
         headers.insert("cf-connecting-ip", "203.0.113.7".parse().unwrap());
         assert_eq!(
             resolve_client("127.0.0.1:1234".parse().unwrap(), &headers, &config).unwrap(),
-            "203.0.113.7:0".parse().unwrap()
+            "203.0.113.7:1234".parse().unwrap()
         );
         assert_eq!(
             resolve_client("192.0.2.8:1234".parse().unwrap(), &headers, &config).unwrap(),

@@ -3,6 +3,14 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use std::{collections::HashMap, fs, net::SocketAddr, path::Path};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocolVersion {
+    #[default]
+    V1,
+    V2,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -12,6 +20,7 @@ pub struct Config {
     pub minecraft_protocol: i32,
     pub protocol_routes: HashMap<String, i32>,
     pub proxy_protocol: bool,
+    pub proxy_protocol_version: ProxyProtocolVersion,
     pub proxy_destination: Option<SocketAddr>,
     pub cloudflare_real_ip_header: bool,
     pub trusted_proxies: Vec<IpNet>,
@@ -27,6 +36,7 @@ impl Default for Config {
             minecraft_protocol: -1,
             protocol_routes: HashMap::from([("/26.2".to_owned(), 776), ("/26.3".to_owned(), 777)]),
             proxy_protocol: true,
+            proxy_protocol_version: ProxyProtocolVersion::default(),
             proxy_destination: None,
             cloudflare_real_ip_header: true,
             trusted_proxies: vec!["127.0.0.1/32".parse().unwrap(), "::1/128".parse().unwrap()],
@@ -102,6 +112,12 @@ mod tests {
         }
         .validate()
         .unwrap();
+    }
+
+    #[test]
+    fn parses_proxy_protocol_versions() {
+        let config: Config = toml::from_str("proxy_protocol_version = \"v2\"").unwrap();
+        assert_eq!(config.proxy_protocol_version, ProxyProtocolVersion::V2);
     }
 
     #[test]

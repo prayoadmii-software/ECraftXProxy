@@ -14,10 +14,11 @@ pub struct BackendPacket {
     pub data: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NegotiatedProtocol {
     pub minecraft: u16,
     pub eagler: u16,
+    pub auth_username: Option<String>,
 }
 
 pub fn client_offered_eagler_protocol(payload: &[u8]) -> Option<u16> {
@@ -51,13 +52,13 @@ pub fn parse_client_protocol(
     }
 
     let handshake_packet_version = cursor.read_u8()?;
-    let (eagler, minecraft_protocols) = match handshake_packet_version {
+    let (eagler, minecraft_protocols, auth_username) = match handshake_packet_version {
         0x01 => {
             let protocol = cursor.read_u8()? as u16;
             let _brand = cursor.read_ascii_string()?;
             let _version = cursor.read_ascii_string()?;
             cursor.finish()?;
-            (1, vec![protocol])
+            (1, vec![protocol], None)
         }
         0x02 => {
             let handshake_count = cursor.read_u16()? as usize;
@@ -87,9 +88,10 @@ pub fn parse_client_protocol(
             let _brand = cursor.read_ascii_string()?;
             let _version = cursor.read_ascii_string()?;
             let _client_auth = cursor.read_bool()?;
-            let _auth_username = cursor.read_ascii_string()?;
+            let auth_username = cursor.read_ascii_string()?;
             cursor.finish()?;
-            (eagler, minecraft_protocols)
+            let auth_username = (!auth_username.is_empty()).then_some(auth_username);
+            (eagler, minecraft_protocols, auth_username)
         }
         _ => bail!("unsupported Eaglercraft version packet"),
     };
@@ -105,6 +107,7 @@ pub fn parse_client_protocol(
     Ok(NegotiatedProtocol {
         minecraft: selected.context("no supported Minecraft protocol was offered by the client")?,
         eagler,
+        auth_username,
     })
 }
 
@@ -127,12 +130,16 @@ pub fn server_version_response(minecraft_protocol: u16, eagler_protocol: u16) ->
     out
 }
 
-pub fn parse_login_request(payload: &[u8], eagler_protocol: u16) -> Result<String> {
+pub fn parse_login_request(
+    payload: &[u8],
+    eagler_protocol: u16,
+    auth_username: Option<&str>,
+) -> Result<String> {
     let mut cursor = Cursor::new(payload);
     if cursor.read_u8()? != 0x04 {
         bail!("expected an Eaglercraft login request");
     }
-    let username = cursor.read_ascii_string()?;
+    let requested_username = cursor.read_ascii_string()?;
     let _requested_server = cursor.read_ascii_string()?;
     let password_length = cursor.read_u8()? as usize;
     cursor.skip(password_length)?;
@@ -162,6 +169,7 @@ pub fn parse_login_request(payload: &[u8], eagler_protocol: u16) -> Result<Strin
     }
     cursor.finish()?;
 
+    let username = auth_username.unwrap_or(&requested_username);
     if username.is_empty()
         || username.len() > 16
         || !username
@@ -565,7 +573,8 @@ mod tests {
             parse_client_protocol(&hello, -1).unwrap(),
             NegotiatedProtocol {
                 minecraft: 777,
-                eagler: 5
+                eagler: 5,
+                auth_username: None
             }
         );
         assert_eq!(client_offered_eagler_protocol(&hello), Some(5));
@@ -582,9 +591,27 @@ mod tests {
             parse_client_protocol(&hello, -1).unwrap(),
             NegotiatedProtocol {
                 minecraft: 47,
-                eagler: 1
+                eagler: 1,
+                auth_username: None
             }
         );
+    }
+
+    #[test]
+    fn reads_authenticated_username_from_initial_handshake() {
+        let mut hello = vec![0x01, 0x02];
+        hello.extend_from_slice(&1u16.to_be_bytes());
+        hello.extend_from_slice(&5u16.to_be_bytes());
+        hello.extend_from_slice(&1u16.to_be_bytes());
+        hello.extend_from_slice(&777u16.to_be_bytes());
+        write_ascii_string(&mut hello, "Incari");
+        write_ascii_string(&mut hello, "1.0");
+        hello.push(0);
+        write_ascii_string(&mut hello, "PrayoadMii");
+
+        let protocol = parse_client_protocol(&hello, -1).unwrap();
+        assert_eq!(protocol.eagler, 5);
+        assert_eq!(protocol.auth_username.as_deref(), Some("PrayoadMii"));
     }
 
     #[test]
@@ -601,7 +628,7 @@ mod tests {
                 request.extend_from_slice(&[0, 0]);
             }
             assert_eq!(
-                parse_login_request(&request, eagler_protocol).unwrap(),
+                parse_login_request(&request, eagler_protocol, None).unwrap(),
                 "Player"
             );
         }
@@ -610,7 +637,19 @@ mod tests {
         write_ascii_string(&mut invalid_username, "!");
         write_ascii_string(&mut invalid_username, "default");
         invalid_username.push(0);
-        assert!(parse_login_request(&invalid_username, 1).is_err());
+        assert!(parse_login_request(&invalid_username, 1, None).is_err());
+    }
+
+    #[test]
+    fn uses_handshake_username_when_login_request_name_is_empty() {
+        let mut request = vec![0x04];
+        write_ascii_string(&mut request, "");
+        write_ascii_string(&mut request, "default");
+        request.push(0);
+        assert_eq!(
+            parse_login_request(&request, 3, Some("IncariPlayer")).unwrap(),
+            "IncariPlayer"
+        );
     }
 
     #[test]

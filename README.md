@@ -17,7 +17,7 @@ can send the player's real IP using the HAProxy PROXY protocol.
 - HTTP WebSocket upgrade on `/`.
 - Eagler MOTD queries are answered using the backend's Minecraft status, player
   counts, sample names, and server icon.
-- HAProxy PROXY protocol v1 to the backend.
+- HAProxy PROXY protocol v1 or v2 to the backend.
 - `CF-Connecting-IP` support, restricted to configured trusted proxy addresses.
 
 The automatic option selects a protocol number advertised by the client; it does
@@ -72,6 +72,8 @@ Validate a config without starting the listener:
 ```
 
 The backend must accept HAProxy PROXY protocol when `proxy_protocol = true`.
+Set `proxy_protocol_version` to the same format configured by the backend;
+`v1` is the default.
 Bind the backend listener to a private interface/firewall it from direct public
 access; otherwise clients can bypass this proxy and spoof forwarded addresses.
 For Cloudflare Tunnel, allow the actual `cloudflared` connection source (for

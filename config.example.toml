@@ -16,6 +16,8 @@ protocol_routes = { "/26.2" = 776, "/26.3" = 777 }
 
 # Backend must be configured to accept HAProxy PROXY protocol.
 proxy_protocol = true
+# Match the format enabled by the backend: "v1" (text) or "v2" (binary).
+proxy_protocol_version = "v2"
 
 # Address clients use to reach this WebSocket listener. Set this when
 # listen_addr binds to a wildcard address and the backend requires a routable
