@@ -1,0 +1,24 @@
+[package]
+name = "ecraftxproxy"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Eaglercraft WebSocket to Minecraft TCP proxy"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+futures-util = "0.3"
+ipnet = { version = "2", features = ["serde"] }
+md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = "1"
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

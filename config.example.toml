@@ -1,0 +1,29 @@
+# WebSocket listener for Eaglercraft clients.
+listen_addr = "0.0.0.0:8081"
+
+# Minecraft backend.
+backend_addr = "127.0.0.1:25565"
+# Hostname sent in the Minecraft handshake; used by Velocity/host-based routing.
+virtual_host = "play.example.com"
+
+# Auto-select the highest Minecraft protocol offered by the client.
+# Set to a number (such as 776 or 777) to force one protocol.
+minecraft_protocol = -1
+
+# Optional protocol overrides. The root route auto-selects with -1; these paths
+# force a version if your backend needs different protocol handling.
+protocol_routes = { "/26.2" = 776, "/26.3" = 777 }
+
+# Backend must be configured to accept HAProxy PROXY protocol.
+proxy_protocol = true
+
+# Address clients use to reach this WebSocket listener. Set this when
+# listen_addr binds to a wildcard address and the backend requires a routable
+# destination address in the PROXY header.
+# proxy_destination = "203.0.113.10:8081"
+
+# CF-Connecting-IP is honored only when the TCP peer matches trusted_proxies.
+cloudflare_real_ip_header = true
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+max_connections = 1024

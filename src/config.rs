@@ -1,0 +1,115 @@
+use anyhow::{Context, Result, bail};
+use ipnet::IpNet;
+use serde::Deserialize;
+use std::{collections::HashMap, fs, net::SocketAddr, path::Path};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen_addr: String,
+    pub backend_addr: String,
+    pub virtual_host: String,
+    pub minecraft_protocol: i32,
+    pub protocol_routes: HashMap<String, i32>,
+    pub proxy_protocol: bool,
+    pub proxy_destination: Option<SocketAddr>,
+    pub cloudflare_real_ip_header: bool,
+    pub trusted_proxies: Vec<IpNet>,
+    pub max_connections: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen_addr: "0.0.0.0:8081".to_owned(),
+            backend_addr: "127.0.0.1:25565".to_owned(),
+            virtual_host: "localhost".to_owned(),
+            minecraft_protocol: -1,
+            protocol_routes: HashMap::from([("/26.2".to_owned(), 776), ("/26.3".to_owned(), 777)]),
+            proxy_protocol: true,
+            proxy_destination: None,
+            cloudflare_real_ip_header: true,
+            trusted_proxies: vec!["127.0.0.1/32".parse().unwrap(), "::1/128".parse().unwrap()],
+            max_connections: 1024,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("unable to read configuration file {}", path.display()))?;
+        let config: Self = toml::from_str(&contents)
+            .with_context(|| format!("invalid TOML in {}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.listen_addr
+            .parse::<SocketAddr>()
+            .context("listen_addr must be a socket address such as 0.0.0.0:8081")?;
+        self.backend_addr
+            .parse::<SocketAddr>()
+            .context("backend_addr must be a socket address such as 127.0.0.1:25565")?;
+        if self.virtual_host.is_empty()
+            || self.virtual_host.len() > 255
+            || self.virtual_host.chars().any(char::is_control)
+        {
+            bail!("virtual_host must be 1-255 characters without control characters");
+        }
+        if self.minecraft_protocol != -1
+            && !(1..=u16::MAX as i32).contains(&self.minecraft_protocol)
+        {
+            bail!("minecraft_protocol must be -1 (auto) or an integer from 1 to 65535");
+        }
+        for (path, protocol) in &self.protocol_routes {
+            if !path.starts_with('/') || path.contains('?') || path.contains('#') {
+                bail!("protocol route {path:?} must be a URL path such as /26.2");
+            }
+            if *protocol != -1 && !(1..=u16::MAX as i32).contains(protocol) {
+                bail!("protocol route {path:?} must be -1 (auto) or an integer from 1 to 65535");
+            }
+        }
+        if self.max_connections == 0 {
+            bail!("max_connections must be greater than zero");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid() {
+        Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn auto_and_custom_minecraft_protocols_are_valid() {
+        Config {
+            minecraft_protocol: -1,
+            ..Config::default()
+        }
+        .validate()
+        .unwrap();
+        Config {
+            minecraft_protocol: 12345,
+            protocol_routes: HashMap::new(),
+            ..Config::default()
+        }
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_zero_connection_limit() {
+        let config = Config {
+            max_connections: 0,
+            ..Config::default()
+        };
+        assert!(config.validate().is_err());
+    }
+}
