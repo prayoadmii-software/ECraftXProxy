@@ -61,11 +61,17 @@ The backend must accept the selected Minecraft protocol directly or use a
 server-side version translator such as ViaVersion. Proxy protocol does not
 perform Minecraft version translation.
 For Minecraft 26.3, keep server-side packet inspection libraries current as
-well. PacketEvents added 26.3 support in [version 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0);
-older versions can reject valid 26.3 packets as unknown IDs. If 2.14.0 still
-reports unknown packet ID 494, run ECraftXProxy with
-`RUST_LOG=ecraftxproxy=debug`; it logs unusually high client packet IDs and
-payload sizes without logging packet contents.
+well. PacketEvents added 26.3 support in [version 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0).
+Eagler protocol V5 also has injected messages that are not Minecraft packets:
+they start with `0xEE`. In particular, `0xEE 0x03` is a V5 skin/texture lookup
+used by the player list, not Minecraft packet ID 494. ECraftXProxy handles V5
+skin/cape lookups and EaglerXServer-style batched `0xEE 0xFF` messages locally,
+without sending them to the Java backend. Since this standalone proxy has no
+Eagler skin service, it replies with the default Steve or Alex skin and no cape;
+other Eagler-only injected features are not bridged.
+This follows the separation used by
+[EaglerXServer's injected-message handler](https://github.com/lax1dude/eaglerxserver/blob/3822c777a960a15e519372399ccfda9190ad73ae/core/src/main/java/net/lax1dude/eaglercraft/backend/server/base/pipeline/EaglerInjectedMessageHandler.java)
+and its [V5 packet definitions](https://github.com/lax1dude/eaglerxserver/blob/3822c777a960a15e519372399ccfda9190ad73ae/protocol-game/src/main/java/net/lax1dude/eaglercraft/v1_8/socket/protocol/GamePluginMessageProtocol.java).
 
 ```sh
 ./target/release/ecraftxproxy -c ./config.toml

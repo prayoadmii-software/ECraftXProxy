@@ -34,6 +34,10 @@ use tracing::{debug, info, warn};
 
 const MAX_WEBSOCKET_MESSAGE: usize = 2 * 1024 * 1024;
 const MAX_BUFFERED_BACKEND_DATA: usize = 4 * 1024 * 1024;
+const EAGLER_INJECTED_MESSAGE_MARKER: u8 = 0xee;
+const EAGLER_V5_MULTI_PACKET_MARKER: u8 = 0xff;
+const MAX_EAGLER_INJECTED_MESSAGE_SIZE: usize = 32 * 1024;
+const MAX_EAGLER_INJECTED_PACKETS: usize = 1024;
 
 #[derive(Clone)]
 struct AppState {
@@ -351,6 +355,31 @@ async fn handle_connection(
                                 }
                             }
                             Phase::Play => {
+                                if selected_eagler_protocol == Some(5)
+                                    && payload.first() == Some(&EAGLER_INJECTED_MESSAGE_MARKER)
+                                {
+                                    let outcome = match handle_eagler_v5_injected_message(payload) {
+                                        Ok(Some(outcome)) => outcome,
+                                        Ok(None) => continue,
+                                        Err(error) => {
+                                            warn!(%client, %error, "invalid Eagler injected message");
+                                            break 'session;
+                                        }
+                                    };
+                                    for packet_id in outcome.unsupported_packet_ids {
+                                        debug!(
+                                            %client,
+                                            packet_id,
+                                            "unsupported Eagler V5 injected message"
+                                        );
+                                    }
+                                    for response in outcome.responses {
+                                        if send_binary(&mut websocket, response).await.is_err() {
+                                            break 'session;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let Some(writer) = backend_writer.as_mut() else { break };
                                 if let Some(minecraft_protocol) = selected_protocol
                                     && let Ok((packet_id, _)) = protocol::read_varint(payload)
@@ -622,6 +651,115 @@ async fn send_binary(websocket: &mut WebSocket, payload: Vec<u8>) -> Result<()> 
         .context("failed to write WebSocket binary message")
 }
 
+#[derive(Default)]
+struct EaglerInjectedMessageOutcome {
+    responses: Vec<Vec<u8>>,
+    unsupported_packet_ids: Vec<u8>,
+}
+
+fn handle_eagler_v5_injected_message(
+    payload: &[u8],
+) -> Result<Option<EaglerInjectedMessageOutcome>> {
+    if payload.first() != Some(&EAGLER_INJECTED_MESSAGE_MARKER) {
+        return Ok(None);
+    }
+
+    let body = &payload[1..];
+    let mut outcome = EaglerInjectedMessageOutcome::default();
+    if body.first() == Some(&EAGLER_V5_MULTI_PACKET_MARKER) {
+        if body.len() > MAX_EAGLER_INJECTED_MESSAGE_SIZE {
+            bail!("Eagler multi-packet message exceeds 32 KiB");
+        }
+        let (packet_count, count_length) = protocol::read_varint(
+            body.get(1..)
+                .context("truncated Eagler multi-packet count")?,
+        )?;
+        let packet_count = usize::try_from(packet_count)
+            .context("Eagler multi-packet count cannot be negative")?;
+        if packet_count > MAX_EAGLER_INJECTED_PACKETS {
+            bail!("Eagler multi-packet count exceeds {MAX_EAGLER_INJECTED_PACKETS}");
+        }
+
+        let mut offset = 1 + count_length;
+        for _ in 0..packet_count {
+            let (packet_length, length_size) = protocol::read_varint(
+                body.get(offset..)
+                    .context("truncated Eagler multi-packet length")?,
+            )?;
+            let packet_length = usize::try_from(packet_length)
+                .context("Eagler packet length cannot be negative")?;
+            if packet_length == 0 {
+                bail!("Eagler multi-packet contains an empty packet");
+            }
+            offset = offset
+                .checked_add(length_size)
+                .context("Eagler multi-packet offset overflow")?;
+            let end = offset
+                .checked_add(packet_length)
+                .context("Eagler packet length overflow")?;
+            let packet = body
+                .get(offset..end)
+                .context("truncated Eagler multi-packet body")?;
+            handle_eagler_v5_packet(packet, &mut outcome)?;
+            offset = end;
+        }
+        if offset != body.len() {
+            bail!("unexpected trailing bytes in Eagler multi-packet");
+        }
+    } else {
+        handle_eagler_v5_packet(body, &mut outcome)?;
+    }
+
+    Ok(Some(outcome))
+}
+
+fn handle_eagler_v5_packet(
+    packet: &[u8],
+    outcome: &mut EaglerInjectedMessageOutcome,
+) -> Result<()> {
+    let packet_id = *packet.first().context("missing Eagler V5 packet ID")?;
+    if !(1..=3).contains(&packet_id) {
+        if !outcome.unsupported_packet_ids.contains(&packet_id) {
+            outcome.unsupported_packet_ids.push(packet_id);
+        }
+        return Ok(());
+    }
+
+    let request_data = packet.get(1..).context("truncated Eagler V5 packet")?;
+    let (request_id, request_id_length) = protocol::read_varint(request_data)?;
+    if request_id < 0 {
+        bail!("Eagler skin request ID cannot be negative");
+    }
+    let uuid = request_data
+        .get(request_id_length..)
+        .context("missing UUID in Eagler skin request")?;
+    if uuid.len() != 16 {
+        bail!("Eagler skin request must contain exactly 16 UUID bytes");
+    }
+
+    let skin_id = default_eagler_skin_id(uuid);
+    let (response_id, response_fields) = match packet_id {
+        1 => (1, vec![skin_id]),
+        2 => (3, vec![0]),
+        3 => (5, vec![skin_id, 0]),
+        _ => unreachable!("only Eagler skin request IDs are handled"),
+    };
+    let mut response = vec![EAGLER_INJECTED_MESSAGE_MARKER, response_id];
+    protocol::write_varint(&mut response, request_id);
+    for field in response_fields {
+        protocol::write_varint(&mut response, field);
+    }
+    outcome.responses.push(response);
+    Ok(())
+}
+
+fn default_eagler_skin_id(uuid: &[u8]) -> i32 {
+    let hash = uuid.chunks_exact(4).fold(0u32, |hash, chunk| {
+        hash ^ u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+    });
+    (hash & 1) as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +768,7 @@ mod tests {
     use tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+        time::{Duration, timeout},
     };
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
 
@@ -721,6 +860,57 @@ mod tests {
         assert_eq!(parse_motd_accept("Accept: other"), None);
     }
 
+    #[test]
+    fn answers_v5_texture_requests_with_default_skin_and_cape() {
+        let mut request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
+        request.extend_from_slice(&[0; 16]);
+
+        let outcome = handle_eagler_v5_injected_message(&request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.responses, vec![vec![0xee, 0x05, 0x07, 0, 0]]);
+        assert!(outcome.unsupported_packet_ids.is_empty());
+    }
+
+    #[test]
+    fn handles_v5_multi_packet_skin_requests() {
+        let mut request = vec![
+            EAGLER_INJECTED_MESSAGE_MARKER,
+            EAGLER_V5_MULTI_PACKET_MARKER,
+        ];
+        protocol::write_varint(&mut request, 1);
+        protocol::write_varint(&mut request, 18);
+        request.push(0x03);
+        request.push(0x07);
+        request.extend_from_slice(&[0; 16]);
+
+        let outcome = handle_eagler_v5_injected_message(&request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.responses, vec![vec![0xee, 0x05, 0x07, 0, 0]]);
+    }
+
+    #[test]
+    fn rejects_truncated_v5_multi_packet_messages() {
+        let request = [
+            EAGLER_INJECTED_MESSAGE_MARKER,
+            EAGLER_V5_MULTI_PACKET_MARKER,
+            1,
+            4,
+            3,
+        ];
+        assert!(handle_eagler_v5_injected_message(&request).is_err());
+    }
+
+    #[test]
+    fn keeps_unsupported_v5_messages_off_the_minecraft_stream() {
+        let outcome = handle_eagler_v5_injected_message(&[EAGLER_INJECTED_MESSAGE_MARKER, 0x06])
+            .unwrap()
+            .unwrap();
+        assert!(outcome.responses.is_empty());
+        assert_eq!(outcome.unsupported_packet_ids, vec![0x06]);
+    }
+
     #[tokio::test]
     async fn bridges_eagler_login_and_minecraft_play_packets() {
         let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -769,6 +959,16 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(packet.data, vec![0x13, 0x07]);
+            let mut unexpected_data = [0];
+            assert!(
+                timeout(
+                    Duration::from_millis(250),
+                    backend.read(&mut unexpected_data)
+                )
+                .await
+                .is_err(),
+                "Eagler injected messages must not reach the Minecraft backend"
+            );
         });
 
         let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -815,6 +1015,19 @@ mod tests {
             .send(ClientMessage::Binary(vec![0x13, 0x07].into()))
             .await
             .unwrap();
+        let mut texture_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
+        texture_request.extend_from_slice(&[0; 16]);
+        websocket
+            .send(ClientMessage::Binary(texture_request.into()))
+            .await
+            .unwrap();
+        let texture_response = timeout(Duration::from_secs(2), websocket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        assert_eq!(texture_response.as_ref(), &[0xee, 0x05, 0x07, 0, 0]);
         backend_task.await.unwrap();
         proxy_task.abort();
     }
