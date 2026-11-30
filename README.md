@@ -25,6 +25,9 @@ not translate Minecraft versions. Eaglercraft 1.5's separate rewind transport,
 online-mode encryption, TLS termination, and HTTP hosting are not included in
 V1.
 
+The listener accepts Eaglercraft WebSocket traffic and connects to the Minecraft
+backend over TCP; it is not a general Java Edition TCP proxy.
+
 ## Initialize configuration
 
 Run `ecraftxproxy init` to copy the example to `./config.toml`. Existing files

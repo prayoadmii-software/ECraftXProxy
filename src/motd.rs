@@ -28,18 +28,42 @@ pub async fn query_backend(
     minecraft_protocol: u16,
     accept: &str,
 ) -> Result<(String, Option<Vec<u8>>)> {
-    timeout(
+    let response = timeout(
         Duration::from_secs(5),
-        query_backend_inner(
-            config,
-            client,
-            proxy_destination,
-            minecraft_protocol,
-            accept,
-        ),
+        async {
+            if let Some(response) = query_backend_inner(
+                config,
+                client,
+                proxy_destination,
+                minecraft_protocol,
+                accept,
+            )
+            .await?
+            {
+                return Ok(response);
+            }
+
+            if minecraft_protocol == 47 {
+                bail!("Minecraft backend closed before returning status for protocol 47");
+            }
+
+            tracing::debug!(
+                minecraft_protocol,
+                "backend closed status connection; retrying with Minecraft protocol 47"
+            );
+            query_backend_inner(config, client, proxy_destination, 47, accept)
+                .await?
+                .context("Minecraft backend closed before returning status for both requested and fallback protocols")
+        },
     )
     .await
-    .context("Minecraft backend status query timed out")?
+    .context("Minecraft backend status query timed out")?;
+    response.with_context(|| {
+        format!(
+            "status query to backend {} failed (Minecraft protocol {}, HAProxy PROXY protocol {})",
+            config.backend_addr, minecraft_protocol, config.proxy_protocol
+        )
+    })
 }
 
 async fn query_backend_inner(
@@ -48,7 +72,7 @@ async fn query_backend_inner(
     proxy_destination: SocketAddr,
     minecraft_protocol: u16,
     accept: &str,
-) -> Result<(String, Option<Vec<u8>>)> {
+) -> Result<Option<(String, Option<Vec<u8>>)>> {
     let backend_addr = config
         .backend_addr
         .parse::<SocketAddr>()
@@ -84,7 +108,7 @@ async fn query_backend_inner(
             .await
             .context("failed to read Minecraft server status")?;
         if count == 0 {
-            bail!("Minecraft backend closed before returning status");
+            break None;
         }
         buffer.extend_from_slice(&read_buffer[..count]);
         if buffer.len() > MAX_STATUS_PACKET_SIZE {
@@ -94,10 +118,13 @@ async fn query_backend_inner(
             if packet.id != 0 {
                 bail!("backend sent unexpected status packet {}", packet.id);
             }
-            break protocol::parse_status_response(&packet.body)?;
+            break Some(protocol::parse_status_response(&packet.body)?);
         }
     };
 
+    let Some(status) = status else {
+        return Ok(None);
+    };
     let icon = if accept.to_ascii_lowercase().contains("noicon") {
         None
     } else {
@@ -109,10 +136,10 @@ async fn query_backend_inner(
             }
         }
     };
-    Ok((
+    Ok(Some((
         create_eagler_response(&status, &config.virtual_host, icon.is_some()),
         icon,
-    ))
+    )))
 }
 
 fn create_eagler_response(status: &Value, server_name: &str, has_icon: bool) -> String {

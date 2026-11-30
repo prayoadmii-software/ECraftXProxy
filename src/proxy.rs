@@ -207,7 +207,10 @@ async fn handle_connection(
                                         warn!(%client, %error, "unsupported client protocol");
                                         let _ = send_binary(
                                             &mut websocket,
-                                            server_error("No compatible Minecraft protocol", None),
+                                            server_error(
+                                                "No compatible Minecraft protocol",
+                                                protocol::client_offered_eagler_protocol(payload),
+                                            ),
                                         )
                                         .await;
                                         break;
@@ -785,42 +788,51 @@ mod tests {
         let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend_listener.local_addr().unwrap();
         let backend_task = tokio::spawn(async move {
-            let (mut backend, _) = backend_listener.accept().await.unwrap();
-            let mut proxy_header = Vec::new();
-            loop {
-                let mut byte = [0];
-                backend.read_exact(&mut byte).await.unwrap();
-                proxy_header.push(byte[0]);
-                if proxy_header.ends_with(b"\r\n") {
-                    break;
+            for expected_protocol in [777, 47] {
+                let (mut backend, _) = backend_listener.accept().await.unwrap();
+                let mut proxy_header = Vec::new();
+                loop {
+                    let mut byte = [0];
+                    backend.read_exact(&mut byte).await.unwrap();
+                    proxy_header.push(byte[0]);
+                    if proxy_header.ends_with(b"\r\n") {
+                        break;
+                    }
                 }
-            }
-            let status_handshake = read_frame(&mut backend).await;
-            assert_eq!(status_handshake[0], 0);
-            assert_eq!(read_varint_from(&status_handshake[1..]).0, 777);
-            assert_eq!(
-                status_handshake[status_handshake.len() - 1],
-                1,
-                "Minecraft handshake must enter status state"
-            );
-            assert_eq!(read_frame(&mut backend).await, [0]);
+                let status_handshake = read_frame(&mut backend).await;
+                assert_eq!(status_handshake[0], 0);
+                assert_eq!(
+                    read_varint_from(&status_handshake[1..]).0,
+                    expected_protocol
+                );
+                assert_eq!(
+                    status_handshake[status_handshake.len() - 1],
+                    1,
+                    "Minecraft handshake must enter status state"
+                );
+                assert_eq!(read_frame(&mut backend).await, [0]);
 
-            let status = serde_json::json!({
-                "description": {
-                    "text": "Welcome ",
-                    "extra": [{"text": "players"}, {"text": "\nHave fun"}]
-                },
-                "players": {
-                    "online": 2,
-                    "max": 30,
-                    "sample": [{"name": "Alex"}]
+                if expected_protocol == 777 {
+                    continue;
                 }
-            })
-            .to_string();
-            let mut packet = vec![0];
-            crate::protocol::write_varint(&mut packet, status.len() as i32);
-            packet.extend_from_slice(status.as_bytes());
-            backend.write_all(&frame_packet(packet)).await.unwrap();
+
+                let status = serde_json::json!({
+                    "description": {
+                        "text": "Welcome ",
+                        "extra": [{"text": "players"}, {"text": "\nHave fun"}]
+                    },
+                    "players": {
+                        "online": 2,
+                        "max": 30,
+                        "sample": [{"name": "Alex"}]
+                    }
+                })
+                .to_string();
+                let mut packet = vec![0];
+                crate::protocol::write_varint(&mut packet, status.len() as i32);
+                packet.extend_from_slice(status.as_bytes());
+                backend.write_all(&frame_packet(packet)).await.unwrap();
+            }
         });
 
         let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

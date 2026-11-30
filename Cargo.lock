@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "ecraftxproxy"
-version = "1.0.1"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "axum",

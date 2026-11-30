@@ -20,6 +20,27 @@ pub struct NegotiatedProtocol {
     pub eagler: u16,
 }
 
+pub fn client_offered_eagler_protocol(payload: &[u8]) -> Option<u16> {
+    let mut cursor = Cursor::new(payload);
+    if cursor.read_u8().ok()? != 0x01 {
+        return None;
+    }
+    match cursor.read_u8().ok()? {
+        0x01 => Some(1),
+        0x02 => {
+            let count = cursor.read_u16().ok()? as usize;
+            if count == 0 || count > 16 {
+                return None;
+            }
+            (0..count)
+                .filter_map(|_| cursor.read_u16().ok())
+                .filter(|version| (2..=5).contains(version))
+                .max()
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_client_protocol(
     payload: &[u8],
     configured_protocol: i32,
@@ -46,14 +67,14 @@ pub fn parse_client_protocol(
             let mut supported_handshakes = Vec::with_capacity(handshake_count);
             for _ in 0..handshake_count {
                 let version = cursor.read_u16()?;
-                if (1..=5).contains(&version) {
+                if (2..=5).contains(&version) {
                     supported_handshakes.push(version);
                 }
             }
             let eagler = supported_handshakes
                 .into_iter()
                 .max()
-                .context("client does not support Eagler handshake protocols 1 through 5")?;
+                .context("client does not support Eagler handshake protocols 2 through 5")?;
 
             let minecraft_count = cursor.read_u16()? as usize;
             if minecraft_count == 0 || minecraft_count > 16 {
@@ -147,7 +168,9 @@ pub fn parse_login_request(payload: &[u8], eagler_protocol: u16) -> Result<Strin
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     {
-        bail!("invalid Minecraft username");
+        bail!(
+            "invalid Minecraft username {username:?} (must contain 1-16 ASCII letters, digits, or underscores)"
+        );
     }
     Ok(username.to_owned())
 }
@@ -175,7 +198,7 @@ pub fn server_finish_login() -> Vec<u8> {
 
 pub fn server_error(message: &str, eagler_protocol: Option<u16>) -> Vec<u8> {
     let bytes = message.as_bytes();
-    let extended_length = eagler_protocol == Some(3);
+    let extended_length = eagler_protocol.is_some_and(|version| version >= 3);
     let length = bytes.len().min(if extended_length {
         u16::MAX as usize
     } else {
@@ -509,14 +532,18 @@ mod tests {
         assert_eq!(&server_version_response(776, 3)[..5], &[0x02, 0, 3, 3, 8]);
         assert_eq!(server_version_response(777, 5).last(), Some(&0));
         assert_eq!(server_version_response(47, 1)[..2], [0x02, 1]);
-        assert_eq!(
-            server_error("bad", Some(3)),
-            [0xff, 0x08, 0, 3, b'b', b'a', b'd']
-        );
-        assert_eq!(
-            server_error("bad", Some(5)),
-            [0xff, 0x08, 3, b'b', b'a', b'd']
-        );
+        for eagler_protocol in [3, 4, 5] {
+            assert_eq!(
+                server_error("bad", Some(eagler_protocol)),
+                [0xff, 0x08, 0, 3, b'b', b'a', b'd']
+            );
+        }
+        for eagler_protocol in [1, 2] {
+            assert_eq!(
+                server_error("bad", Some(eagler_protocol)),
+                [0xff, 0x08, 3, b'b', b'a', b'd']
+            );
+        }
     }
 
     #[test]
@@ -541,6 +568,7 @@ mod tests {
                 eagler: 5
             }
         );
+        assert_eq!(client_offered_eagler_protocol(&hello), Some(5));
         assert_eq!(parse_client_protocol(&hello, 776).unwrap().minecraft, 776);
         assert!(parse_client_protocol(&hello, 47).is_err());
     }
