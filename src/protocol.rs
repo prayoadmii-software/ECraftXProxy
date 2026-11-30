@@ -499,7 +499,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn read_varint(data: &[u8]) -> Result<(i32, usize)> {
+pub(crate) fn read_varint(data: &[u8]) -> Result<(i32, usize)> {
     let mut result = 0u32;
     for index in 0..5 {
         let byte = *data.get(index).context("truncated VarInt")?;
@@ -688,6 +688,11 @@ mod tests {
         assert_eq!(decoded.id, 2);
         assert_eq!(decoded.data, original);
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn reads_extended_client_packet_ids_for_diagnostics() {
+        assert_eq!(read_varint(&[0xee, 0x03]).unwrap(), (494, 2));
     }
 
     #[test]

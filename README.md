@@ -62,7 +62,10 @@ server-side version translator such as ViaVersion. Proxy protocol does not
 perform Minecraft version translation.
 For Minecraft 26.3, keep server-side packet inspection libraries current as
 well. PacketEvents added 26.3 support in [version 2.14.0](https://github.com/retrooper/packetevents/releases/tag/v2.14.0);
-older versions can reject valid 26.3 packets as unknown IDs.
+older versions can reject valid 26.3 packets as unknown IDs. If 2.14.0 still
+reports unknown packet ID 494, run ECraftXProxy with
+`RUST_LOG=ecraftxproxy=debug`; it logs unusually high client packet IDs and
+payload sizes without logging packet contents.
 
 ```sh
 ./target/release/ecraftxproxy -c ./config.toml

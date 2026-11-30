@@ -352,6 +352,18 @@ async fn handle_connection(
                             }
                             Phase::Play => {
                                 let Some(writer) = backend_writer.as_mut() else { break };
+                                if let Some(minecraft_protocol) = selected_protocol
+                                    && let Ok((packet_id, _)) = protocol::read_varint(payload)
+                                    && packet_id > 127
+                                {
+                                    debug!(
+                                        %client,
+                                        minecraft_protocol,
+                                        packet_id,
+                                        packet_bytes = payload.len(),
+                                        "forwarding extended Minecraft client packet"
+                                    );
+                                }
                                 let packet = frame_client_packet(
                                     payload.to_vec(),
                                     compression_threshold,
