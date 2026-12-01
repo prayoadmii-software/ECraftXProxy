@@ -29,3 +29,9 @@ cloudflare_real_ip_header = true
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
 
 max_connections = 1024
+
+# Eaglercraft V5 WebRTC signaling. Voice is opt-in and disabled by default.
+# Configure reachable STUN/TURN URLs for clients if needed. TURN credentials
+# use the EaglerXServer format: "turn:host:port;username;password".
+voice_chat_enabled = false
+voice_ice_servers = []

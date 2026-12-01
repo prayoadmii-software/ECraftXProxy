@@ -21,6 +21,12 @@ pub struct NegotiatedProtocol {
     pub auth_username: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoginRequest {
+    pub username: String,
+    pub voice_capable: bool,
+}
+
 pub fn client_offered_eagler_protocol(payload: &[u8]) -> Option<u16> {
     let mut cursor = Cursor::new(payload);
     if cursor.read_u8().ok()? != 0x01 {
@@ -130,11 +136,20 @@ pub fn server_version_response(minecraft_protocol: u16, eagler_protocol: u16) ->
     out
 }
 
+#[cfg(test)]
 pub fn parse_login_request(
     payload: &[u8],
     eagler_protocol: u16,
     auth_username: Option<&str>,
 ) -> Result<String> {
+    Ok(parse_login_request_details(payload, eagler_protocol, auth_username)?.username)
+}
+
+pub fn parse_login_request_details(
+    payload: &[u8],
+    eagler_protocol: u16,
+    auth_username: Option<&str>,
+) -> Result<LoginRequest> {
     let mut cursor = Cursor::new(payload);
     if cursor.read_u8()? != 0x04 {
         bail!("expected an Eaglercraft login request");
@@ -143,6 +158,7 @@ pub fn parse_login_request(
     let _requested_server = cursor.read_ascii_string()?;
     let password_length = cursor.read_u8()? as usize;
     cursor.skip(password_length)?;
+    let mut voice_capable = false;
     if eagler_protocol >= 4 {
         let cookies_enabled = cursor.read_bool()?;
         let cookie_length = cursor.read_u8()? as usize;
@@ -154,9 +170,14 @@ pub fn parse_login_request(
     }
     if eagler_protocol >= 5 {
         let capabilities = cursor.read_varint()?;
-        let capability_count = (capabilities as u32).count_ones();
-        for _ in 0..capability_count {
-            cursor.read_varint()?;
+        let mut remaining = capabilities as u32;
+        while remaining != 0 {
+            let capability_id = remaining.trailing_zeros();
+            let versions = cursor.read_varint()?;
+            if capability_id == 1 && versions & 1 != 0 {
+                voice_capable = true;
+            }
+            remaining &= remaining - 1;
         }
         let extended_count = cursor.read_u8()?;
         if extended_count > 32 {
@@ -180,7 +201,10 @@ pub fn parse_login_request(
             "invalid Minecraft username {username:?} (must contain 1-16 ASCII letters, digits, or underscores)"
         );
     }
-    Ok(username.to_owned())
+    Ok(LoginRequest {
+        username: username.to_owned(),
+        voice_capable,
+    })
 }
 
 pub fn offline_uuid(username: &str) -> Uuid {
@@ -190,12 +214,23 @@ pub fn offline_uuid(username: &str) -> Uuid {
     Uuid::from_bytes(digest.into())
 }
 
-pub fn server_allow_login(username: &str, uuid: Uuid, eagler_protocol: u16) -> Vec<u8> {
+pub fn server_allow_login(
+    username: &str,
+    uuid: Uuid,
+    eagler_protocol: u16,
+    voice_capable: bool,
+) -> Vec<u8> {
     let mut out = vec![0x05, username.len() as u8];
     out.extend_from_slice(username.as_bytes());
     out.extend_from_slice(uuid.as_bytes());
     if eagler_protocol >= 5 {
-        out.extend_from_slice(&[0, 0]);
+        if voice_capable {
+            write_varint(&mut out, 1 << 1);
+            out.push(1);
+            out.push(0);
+        } else {
+            out.extend_from_slice(&[0, 0]);
+        }
     }
     out
 }
@@ -702,4 +737,22 @@ mod tests {
             "b50ad385-829d-3141-a216-7e7d7539ba7f"
         );
     }
+}
+
+#[test]
+fn negotiates_eagler_v5_voice_capability() {
+    let mut request = vec![0x04];
+    write_ascii_string(&mut request, "Player");
+    write_ascii_string(&mut request, "default");
+    request.extend_from_slice(&[0, 0, 0]);
+    write_varint(&mut request, 1 << 1);
+    write_varint(&mut request, 1);
+    request.push(0);
+
+    let login = parse_login_request_details(&request, 5, None).unwrap();
+    assert_eq!(login.username, "Player");
+    assert!(login.voice_capable);
+    assert!(
+        server_allow_login("Player", Uuid::nil(), 5, login.voice_capable).ends_with(&[2, 1, 0])
+    );
 }

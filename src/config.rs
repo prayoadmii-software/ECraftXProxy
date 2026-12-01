@@ -25,6 +25,8 @@ pub struct Config {
     pub cloudflare_real_ip_header: bool,
     pub trusted_proxies: Vec<IpNet>,
     pub max_connections: usize,
+    pub voice_chat_enabled: bool,
+    pub voice_ice_servers: Vec<String>,
 }
 
 impl Default for Config {
@@ -41,6 +43,8 @@ impl Default for Config {
             cloudflare_real_ip_header: true,
             trusted_proxies: vec!["127.0.0.1/32".parse().unwrap(), "::1/128".parse().unwrap()],
             max_connections: 1024,
+            voice_chat_enabled: false,
+            voice_ice_servers: Vec::new(),
         }
     }
 }
@@ -83,6 +87,16 @@ impl Config {
         }
         if self.max_connections == 0 {
             bail!("max_connections must be greater than zero");
+        }
+        if self.voice_ice_servers.len() > 64 {
+            bail!("voice_ice_servers must contain no more than 64 entries");
+        }
+        for server in &self.voice_ice_servers {
+            if server.is_empty() || server.len() > 1024 || server.chars().any(char::is_control) {
+                bail!(
+                    "each voice_ice_servers entry must be 1-1024 characters without control characters"
+                );
+            }
         }
         Ok(())
     }
@@ -127,5 +141,28 @@ mod tests {
             ..Config::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validates_voice_ice_server_entries() {
+        Config {
+            voice_chat_enabled: true,
+            voice_ice_servers: vec!["stun:stun.example.com:3478".to_owned()],
+            ..Config::default()
+        }
+        .validate()
+        .unwrap();
+        Config {
+            voice_ice_servers: vec![String::new()],
+            ..Config::default()
+        }
+        .validate()
+        .unwrap_err();
+        Config {
+            voice_ice_servers: vec!["stun:example.com\n".to_owned()],
+            ..Config::default()
+        }
+        .validate()
+        .unwrap_err();
     }
 }

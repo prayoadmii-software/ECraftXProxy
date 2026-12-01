@@ -71,7 +71,14 @@ profile data during login and serves those textures to other currently connected
 Eaglercraft V5 players by UUID. Textures are kept in memory only for the active
 session; missing profiles fall back to the default Steve or Alex skin and no
 cape. Skin data is not synchronized with Java/Vanilla players or the backend,
-and other Eagler-only injected features are not bridged.
+and Eagler V5 voice signaling can be enabled separately with `voice_chat_enabled`;
+the proxy routes WebRTC signaling between active Eagler players but does not
+relay audio. Configure reachable `voice_ice_servers` (STUN/TURN URLs) for your
+network; authenticated TURN entries use `turn:host:port;username;password`.
+Voice remains disabled by default, matching EaglerXServer's opt-in
+default and its warning about abuse on public servers. The proxy uses one
+shared voice group for its connected Eagler V5 clients; it does not synchronize
+voice with Java/Vanilla players.
 This follows the separation used by
 [EaglerXServer's injected-message handler](https://github.com/lax1dude/eaglerxserver/blob/3822c777a960a15e519372399ccfda9190ad73ae/core/src/main/java/net/lax1dude/eaglercraft/backend/server/base/pipeline/EaglerInjectedMessageHandler.java)
 and its [V5 packet definitions](https://github.com/lax1dude/eaglerxserver/blob/3822c777a960a15e519372399ccfda9190ad73ae/protocol-game/src/main/java/net/lax1dude/eaglercraft/v1_8/socket/protocol/GamePluginMessageProtocol.java).
