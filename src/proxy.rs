@@ -4,8 +4,7 @@ use crate::{
     protocol::{
         self, BackendPacket, frame_client_packet, minecraft_cookie_response, minecraft_handshake,
         minecraft_login_acknowledged, minecraft_login_start, next_backend_packet, offline_uuid,
-        parse_compression_threshold, parse_login_cookie_request, parse_login_request,
-        server_allow_login, server_error,
+        parse_compression_threshold, parse_login_cookie_request, server_allow_login, server_error,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -25,11 +24,12 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
-    sync::{OwnedSemaphorePermit, RwLock, Semaphore},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc},
 };
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -44,6 +44,13 @@ const MAX_EAGLER_INJECTED_PACKETS: usize = 1024;
 const MAX_EAGLER_PROFILE_DATA_ENTRIES: usize = 8;
 const EAGLER_CUSTOM_SKIN_SIZE: usize = 12_288;
 const EAGLER_CUSTOM_CAPE_SIZE: usize = 1_173;
+const MAX_VOICE_SIGNAL_SIZE: usize = 32_750;
+const VOICE_CONNECTS_PER_MINUTE: usize = 20;
+const VOICE_REQUESTS_PER_MINUTE: usize = 120;
+const VOICE_SIGNALS_PER_MINUTE: usize = 600;
+const VOICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const VOICE_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_QUEUED_VOICE_PACKETS: usize = 32;
 
 #[derive(Clone)]
 struct AppState {
@@ -55,7 +62,43 @@ struct AppState {
 
 struct ActiveEaglerPlayer {
     session_id: Uuid,
+    username: String,
     textures: EaglerPlayerTextures,
+    voice_sender: Option<mpsc::Sender<Vec<u8>>>,
+    voice_active: bool,
+    voice_peers: HashMap<Uuid, VoicePeerState>,
+    voice_connect_rate: VoiceRateLimit,
+    voice_request_rate: VoiceRateLimit,
+    voice_signal_rate: VoiceRateLimit,
+}
+
+#[derive(Clone, Copy)]
+enum VoicePeerState {
+    Pending(Instant),
+    Established,
+}
+
+#[derive(Default)]
+struct VoiceRateLimit {
+    events: std::collections::VecDeque<Instant>,
+}
+
+impl VoiceRateLimit {
+    fn allow(&mut self, maximum: usize) -> bool {
+        let now = Instant::now();
+        while self
+            .events
+            .front()
+            .is_some_and(|event| now.duration_since(*event) >= VOICE_RATE_WINDOW)
+        {
+            self.events.pop_front();
+        }
+        if self.events.len() >= maximum {
+            return false;
+        }
+        self.events.push_back(now);
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -259,6 +302,8 @@ async fn handle_connection(
     let mut active_eagler_uuid = None;
     let mut player_textures = None;
     let mut profile_data_keys = HashSet::new();
+    let (voice_sender, mut voice_receiver) = mpsc::channel(MAX_QUEUED_VOICE_PACKETS);
+    let mut voice_allowed = false;
 
     'session: loop {
         let mut read_buffer = [0u8; 16 * 1024];
@@ -321,12 +366,12 @@ async fn handle_connection(
                                 let Some(eagler_protocol) = selected_eagler_protocol else {
                                     break;
                                 };
-                                let username = match parse_login_request(
+                                let login = match protocol::parse_login_request_details(
                                     payload,
                                     eagler_protocol,
                                     selected_auth_username.as_deref(),
                                 ) {
-                                    Ok(username) => username,
+                                    Ok(login) => login,
                                     Err(error) => {
                                         warn!(%client, %error, "invalid Eaglercraft login request");
                                         let _ = send_binary(
@@ -340,12 +385,17 @@ async fn handle_connection(
                                         break;
                                     }
                                 };
+                                let username = login.username;
+                                voice_allowed = eagler_protocol == 5
+                                    && state.config.voice_chat_enabled
+                                    && login.voice_capable;
                                 if send_binary(
                                     &mut websocket,
                                     server_allow_login(
                                         &username,
                                         offline_uuid(&username),
                                         eagler_protocol,
+                                        voice_allowed,
                                     ),
                                 )
                                 .await
@@ -360,7 +410,15 @@ async fn handle_connection(
                                         uuid,
                                         ActiveEaglerPlayer {
                                             session_id,
+                                            username: username.clone(),
                                             textures: textures.clone(),
+                                            voice_sender: voice_allowed
+                                                .then(|| voice_sender.clone()),
+                                            voice_active: false,
+                                            voice_peers: HashMap::new(),
+                                            voice_connect_rate: VoiceRateLimit::default(),
+                                            voice_request_rate: VoiceRateLimit::default(),
+                                            voice_signal_rate: VoiceRateLimit::default(),
                                         },
                                     );
                                     active_eagler_uuid = Some(uuid);
@@ -430,8 +488,13 @@ async fn handle_connection(
                                     && payload.first() == Some(&EAGLER_INJECTED_MESSAGE_MARKER)
                                 {
                                     let outcome = {
-                                        let players = state.eagler_players.read().await;
-                                        handle_eagler_v5_injected_message(payload, &players)
+                                        let mut players = state.eagler_players.write().await;
+                                        handle_eagler_v5_injected_message(
+                                            payload,
+                                            &mut players,
+                                            active_eagler_uuid,
+                                            session_id,
+                                        )
                                     };
                                     let outcome = match outcome {
                                         Ok(Some(outcome)) => outcome,
@@ -452,6 +515,10 @@ async fn handle_connection(
                                         if send_binary(&mut websocket, response).await.is_err() {
                                             break 'session;
                                         }
+                                    }
+                                    if !outcome.voice_forwards.is_empty() {
+                                        let players = state.eagler_players.read().await;
+                                        send_voice_forwards(&players, outcome.voice_forwards);
                                     }
                                     continue;
                                 }
@@ -531,6 +598,13 @@ async fn handle_connection(
                     }
                 }
             }
+            voice_packet = voice_receiver.recv() => {
+                if let Some(payload) = voice_packet
+                    && send_binary(&mut websocket, payload).await.is_err()
+                {
+                    break 'session;
+                }
+            }
             backend_read = async {
                 match backend_reader.as_mut() {
                     Some(reader) => reader.read(&mut read_buffer).await,
@@ -585,6 +659,16 @@ async fn handle_connection(
                                     }
                                     phase = Phase::Play;
                                     info!(%client, "Minecraft login completed");
+                                    if voice_allowed
+                                        && send_binary(
+                                            &mut websocket,
+                                            server_voice_allowed(&state.config.voice_ice_servers),
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        break 'session;
+                                    }
                                 }
                                 Err(error) => {
                                     warn!(%client, %error, "Minecraft backend login failed");
@@ -614,12 +698,7 @@ async fn handle_connection(
     }
     if let Some(uuid) = active_eagler_uuid {
         let mut players = state.eagler_players.write().await;
-        if players
-            .get(&uuid)
-            .is_some_and(|player| player.session_id == session_id)
-        {
-            players.remove(&uuid);
-        }
+        remove_active_eagler_player(&mut players, uuid, session_id);
     }
     let _ = websocket.close().await;
 }
@@ -739,11 +818,14 @@ async fn send_binary(websocket: &mut WebSocket, payload: Vec<u8>) -> Result<()> 
 struct EaglerInjectedMessageOutcome {
     responses: Vec<Vec<u8>>,
     unsupported_packet_ids: Vec<u8>,
+    voice_forwards: Vec<(Uuid, Vec<u8>)>,
 }
 
 fn handle_eagler_v5_injected_message(
     payload: &[u8],
-    players: &HashMap<Uuid, ActiveEaglerPlayer>,
+    players: &mut HashMap<Uuid, ActiveEaglerPlayer>,
+    sender_uuid: Option<Uuid>,
+    session_id: Uuid,
 ) -> Result<Option<EaglerInjectedMessageOutcome>> {
     if payload.first() != Some(&EAGLER_INJECTED_MESSAGE_MARKER) {
         return Ok(None);
@@ -785,14 +867,14 @@ fn handle_eagler_v5_injected_message(
             let packet = body
                 .get(offset..end)
                 .context("truncated Eagler multi-packet body")?;
-            handle_eagler_v5_packet(packet, &mut outcome, players)?;
+            handle_eagler_v5_packet(packet, &mut outcome, players, sender_uuid, session_id)?;
             offset = end;
         }
         if offset != body.len() {
             bail!("unexpected trailing bytes in Eagler multi-packet");
         }
     } else {
-        handle_eagler_v5_packet(body, &mut outcome, players)?;
+        handle_eagler_v5_packet(body, &mut outcome, players, sender_uuid, session_id)?;
     }
 
     Ok(Some(outcome))
@@ -801,9 +883,22 @@ fn handle_eagler_v5_injected_message(
 fn handle_eagler_v5_packet(
     packet: &[u8],
     outcome: &mut EaglerInjectedMessageOutcome,
-    players: &HashMap<Uuid, ActiveEaglerPlayer>,
+    players: &mut HashMap<Uuid, ActiveEaglerPlayer>,
+    sender_uuid: Option<Uuid>,
+    session_id: Uuid,
 ) -> Result<()> {
     let packet_id = *packet.first().context("missing Eagler V5 packet ID")?;
+    if (6..=11).contains(&packet_id) {
+        let sender_uuid = sender_uuid.context("voice packet from unregistered Eagler session")?;
+        return handle_eagler_v5_voice_packet(
+            packet,
+            packet_id,
+            sender_uuid,
+            session_id,
+            players,
+            outcome,
+        );
+    }
     if !(1..=3).contains(&packet_id) {
         if !outcome.unsupported_packet_ids.contains(&packet_id) {
             outcome.unsupported_packet_ids.push(packet_id);
@@ -837,6 +932,371 @@ fn handle_eagler_v5_packet(
     };
     outcome.responses.push(response);
     Ok(())
+}
+
+fn handle_eagler_v5_voice_packet(
+    packet: &[u8],
+    packet_id: u8,
+    sender_uuid: Uuid,
+    session_id: Uuid,
+    players: &mut HashMap<Uuid, ActiveEaglerPlayer>,
+    outcome: &mut EaglerInjectedMessageOutcome,
+) -> Result<()> {
+    let data = packet.get(1..).context("truncated Eagler voice packet")?;
+    let Some(sender) = players.get(&sender_uuid) else {
+        return Ok(());
+    };
+    if sender.session_id != session_id || sender.voice_sender.is_none() {
+        return Ok(());
+    }
+
+    match packet_id {
+        0x06 => {
+            let target_uuid = read_voice_uuid(data)?;
+            if target_uuid == sender_uuid {
+                return Ok(());
+            }
+            let allowed = players.get_mut(&sender_uuid).is_some_and(|player| {
+                player.voice_active && player.voice_request_rate.allow(VOICE_REQUESTS_PER_MINUTE)
+            });
+            if !allowed {
+                return Ok(());
+            }
+            let reciprocal = players.get(&target_uuid).is_some_and(|target| {
+                target.voice_active
+                    && target.voice_sender.is_some()
+                    && matches!(
+                        target.voice_peers.get(&sender_uuid),
+                        Some(VoicePeerState::Pending(created))
+                            if created.elapsed() <= VOICE_REQUEST_TIMEOUT
+                    )
+            });
+            if reciprocal {
+                if let Some(sender) = players.get_mut(&sender_uuid) {
+                    sender
+                        .voice_peers
+                        .insert(target_uuid, VoicePeerState::Established);
+                }
+                if let Some(target) = players.get_mut(&target_uuid) {
+                    target
+                        .voice_peers
+                        .insert(sender_uuid, VoicePeerState::Established);
+                }
+                outcome
+                    .voice_forwards
+                    .push((target_uuid, voice_peer_packet(0x07, sender_uuid, false)));
+                outcome
+                    .responses
+                    .push(voice_peer_packet(0x07, target_uuid, true));
+            } else if players
+                .get(&target_uuid)
+                .is_some_and(|target| target.voice_active && target.voice_sender.is_some())
+            {
+                let state = players
+                    .get(&sender_uuid)
+                    .and_then(|sender| sender.voice_peers.get(&target_uuid));
+                if !matches!(state, Some(VoicePeerState::Established)) {
+                    let expired = players.get(&target_uuid).is_some_and(|target| {
+                        matches!(
+                            target.voice_peers.get(&sender_uuid),
+                            Some(VoicePeerState::Pending(created))
+                                if created.elapsed() > VOICE_REQUEST_TIMEOUT
+                        )
+                    });
+                    if expired && let Some(target) = players.get_mut(&target_uuid) {
+                        target.voice_peers.remove(&sender_uuid);
+                    }
+                    if let Some(sender) = players.get_mut(&sender_uuid) {
+                        sender
+                            .voice_peers
+                            .entry(target_uuid)
+                            .or_insert(VoicePeerState::Pending(Instant::now()));
+                    }
+                }
+            }
+        }
+        0x07 => {
+            require_empty_voice_payload(data)?;
+            let connected = players.get_mut(&sender_uuid).is_some_and(|player| {
+                !player.voice_active && player.voice_connect_rate.allow(VOICE_CONNECTS_PER_MINUTE)
+            });
+            if !connected {
+                return Ok(());
+            }
+            if let Some(sender) = players.get_mut(&sender_uuid) {
+                sender.voice_active = true;
+            }
+            let active = active_voice_players(players);
+            let user_list = voice_user_list_packet(&active);
+            for (uuid, _) in &active {
+                if *uuid == sender_uuid {
+                    outcome.responses.push(user_list.clone());
+                } else {
+                    outcome.voice_forwards.push((*uuid, user_list.clone()));
+                    outcome
+                        .voice_forwards
+                        .push((*uuid, voice_peer_announce_packet(sender_uuid)));
+                    outcome.responses.push(voice_peer_announce_packet(*uuid));
+                }
+            }
+        }
+        0x08 => {
+            require_empty_voice_payload(data)?;
+            disconnect_voice_player(sender_uuid, players, outcome);
+        }
+        0x09 => {
+            let target_uuid = read_voice_uuid(data)?;
+            disconnect_voice_peer(sender_uuid, target_uuid, players, outcome);
+        }
+        0x0a | 0x0b => {
+            let target_uuid = read_voice_uuid_prefix(data)?;
+            let payload_data = &data[16..];
+            let (length, length_size) = protocol::read_varint(payload_data)?;
+            let length = usize::try_from(length).context("negative Eagler voice signal length")?;
+            if length > MAX_VOICE_SIGNAL_SIZE {
+                bail!("Eagler voice signal exceeds {MAX_VOICE_SIGNAL_SIZE} bytes");
+            }
+            let value_start = 16usize
+                .checked_add(length_size)
+                .context("Eagler voice signal offset overflow")?;
+            let value_end = value_start
+                .checked_add(length)
+                .context("Eagler voice signal length overflow")?;
+            let signal = data
+                .get(value_start..value_end)
+                .context("truncated Eagler voice signal")?;
+            if value_end != data.len() {
+                bail!("unexpected trailing bytes in Eagler voice signal");
+            }
+            let allowed = players.get_mut(&sender_uuid).is_some_and(|player| {
+                player.voice_active
+                    && player.voice_signal_rate.allow(VOICE_SIGNALS_PER_MINUTE)
+                    && matches!(
+                        player.voice_peers.get(&target_uuid),
+                        Some(VoicePeerState::Established)
+                    )
+            });
+            let target_allowed = players.get(&target_uuid).is_some_and(|target| {
+                target.voice_active
+                    && target.voice_sender.is_some()
+                    && matches!(
+                        target.voice_peers.get(&sender_uuid),
+                        Some(VoicePeerState::Established)
+                    )
+            });
+            if allowed && target_allowed {
+                outcome.voice_forwards.push((
+                    target_uuid,
+                    voice_signal_packet(packet_id, sender_uuid, signal),
+                ));
+            }
+        }
+        _ => unreachable!("only supported Eagler voice packet IDs are dispatched"),
+    }
+    Ok(())
+}
+
+fn read_voice_uuid(data: &[u8]) -> Result<Uuid> {
+    if data.len() != 16 {
+        bail!("Eagler voice packet must contain exactly 16 UUID bytes");
+    }
+    read_voice_uuid_prefix(data)
+}
+
+fn read_voice_uuid_prefix(data: &[u8]) -> Result<Uuid> {
+    let bytes = data
+        .get(..16)
+        .context("missing UUID in Eagler voice packet")?;
+    Uuid::from_slice(bytes).context("invalid UUID in Eagler voice packet")
+}
+
+fn require_empty_voice_payload(data: &[u8]) -> Result<()> {
+    if !data.is_empty() {
+        bail!("unexpected data in Eagler voice control packet");
+    }
+    Ok(())
+}
+
+fn disconnect_voice_player(
+    player_uuid: Uuid,
+    players: &mut HashMap<Uuid, ActiveEaglerPlayer>,
+    outcome: &mut EaglerInjectedMessageOutcome,
+) {
+    let peers = {
+        let Some(player) = players.get_mut(&player_uuid) else {
+            return;
+        };
+        if !player.voice_active {
+            return;
+        }
+        player.voice_active = false;
+        std::mem::take(&mut player.voice_peers)
+    };
+    for (peer_uuid, state) in peers {
+        if matches!(state, VoicePeerState::Established) {
+            if let Some(peer) = players.get_mut(&peer_uuid) {
+                peer.voice_peers.remove(&player_uuid);
+            }
+            outcome
+                .voice_forwards
+                .push((peer_uuid, voice_uuid_packet(0x09, player_uuid)));
+            outcome.responses.push(voice_uuid_packet(0x09, peer_uuid));
+        } else if let Some(peer) = players.get_mut(&peer_uuid) {
+            peer.voice_peers.remove(&player_uuid);
+        }
+    }
+    let user_list = voice_user_list_packet(&active_voice_players(players));
+    for (uuid, _) in active_voice_players(players) {
+        outcome.voice_forwards.push((uuid, user_list.clone()));
+    }
+}
+
+fn disconnect_voice_peer(
+    player_uuid: Uuid,
+    peer_uuid: Uuid,
+    players: &mut HashMap<Uuid, ActiveEaglerPlayer>,
+    outcome: &mut EaglerInjectedMessageOutcome,
+) {
+    let state = players
+        .get_mut(&player_uuid)
+        .and_then(|player| player.voice_peers.remove(&peer_uuid));
+    let peer_state = players
+        .get_mut(&peer_uuid)
+        .and_then(|peer| peer.voice_peers.remove(&player_uuid));
+    if matches!(state, Some(VoicePeerState::Established))
+        || matches!(peer_state, Some(VoicePeerState::Established))
+    {
+        outcome
+            .voice_forwards
+            .push((peer_uuid, voice_uuid_packet(0x09, player_uuid)));
+        outcome.responses.push(voice_uuid_packet(0x09, peer_uuid));
+    }
+}
+
+fn active_voice_players(players: &HashMap<Uuid, ActiveEaglerPlayer>) -> Vec<(Uuid, String)> {
+    players
+        .iter()
+        .filter(|(_, player)| player.voice_active && player.voice_sender.is_some())
+        .map(|(uuid, player)| (*uuid, player.username.clone()))
+        .collect()
+}
+
+fn voice_user_list_packet(players: &[(Uuid, String)]) -> Vec<u8> {
+    let mut packet = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x0c];
+    protocol::write_varint(&mut packet, players.len() as i32);
+    for (uuid, _) in players {
+        packet.extend_from_slice(uuid.as_bytes());
+    }
+    for (_, username) in players {
+        write_voice_string(&mut packet, username);
+    }
+    packet
+}
+
+fn voice_peer_announce_packet(uuid: Uuid) -> Vec<u8> {
+    voice_uuid_packet(0x08, uuid)
+}
+
+fn voice_uuid_packet(packet_id: u8, uuid: Uuid) -> Vec<u8> {
+    let mut packet = vec![EAGLER_INJECTED_MESSAGE_MARKER, packet_id];
+    packet.extend_from_slice(uuid.as_bytes());
+    packet
+}
+
+fn voice_peer_packet(packet_id: u8, uuid: Uuid, offer: bool) -> Vec<u8> {
+    let mut packet = vec![EAGLER_INJECTED_MESSAGE_MARKER, packet_id];
+    packet.extend_from_slice(uuid.as_bytes());
+    packet.push(u8::from(offer));
+    packet
+}
+
+fn voice_signal_packet(packet_id: u8, sender_uuid: Uuid, signal: &[u8]) -> Vec<u8> {
+    let mut packet = vec![EAGLER_INJECTED_MESSAGE_MARKER, packet_id];
+    packet.extend_from_slice(sender_uuid.as_bytes());
+    protocol::write_varint(&mut packet, signal.len() as i32);
+    packet.extend_from_slice(signal);
+    packet
+}
+
+fn server_voice_allowed(ice_servers: &[String]) -> Vec<u8> {
+    let mut packet = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x06, 1];
+    protocol::write_varint(&mut packet, ice_servers.len() as i32);
+    for server in ice_servers {
+        write_voice_string(&mut packet, server);
+    }
+    packet
+}
+
+fn write_voice_string(packet: &mut Vec<u8>, value: &str) {
+    protocol::write_varint(packet, value.len() as i32);
+    packet.extend_from_slice(value.as_bytes());
+}
+
+fn send_voice_forwards(
+    players: &HashMap<Uuid, ActiveEaglerPlayer>,
+    forwards: Vec<(Uuid, Vec<u8>)>,
+) {
+    for (recipient, payload) in forwards {
+        if let Some(sender) = players
+            .get(&recipient)
+            .and_then(|player| player.voice_sender.as_ref())
+        {
+            try_send_voice(sender, recipient, payload);
+        }
+    }
+}
+
+fn try_send_voice(sender: &mpsc::Sender<Vec<u8>>, recipient: Uuid, payload: Vec<u8>) {
+    match sender.try_send(payload) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            debug!(%recipient, "voice outbound queue full; dropping signaling packet");
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            debug!(%recipient, "voice recipient disconnected");
+        }
+    }
+}
+
+fn remove_active_eagler_player(
+    players: &mut HashMap<Uuid, ActiveEaglerPlayer>,
+    uuid: Uuid,
+    session_id: Uuid,
+) {
+    if !players
+        .get(&uuid)
+        .is_some_and(|player| player.session_id == session_id)
+    {
+        return;
+    }
+    let Some(player) = players.remove(&uuid) else {
+        return;
+    };
+    for (peer_uuid, state) in player.voice_peers {
+        if matches!(state, VoicePeerState::Established) {
+            if let Some(peer) = players.get_mut(&peer_uuid) {
+                peer.voice_peers.remove(&uuid);
+            }
+            if let Some(peer) = players.get(&peer_uuid)
+                && let Some(sender) = peer.voice_sender.as_ref()
+            {
+                try_send_voice(sender, peer_uuid, voice_uuid_packet(0x09, uuid));
+            }
+        } else if let Some(peer) = players.get_mut(&peer_uuid) {
+            peer.voice_peers.remove(&uuid);
+        }
+    }
+    if player.voice_active {
+        let active = active_voice_players(players);
+        let packet = voice_user_list_packet(&active);
+        send_voice_forwards(
+            players,
+            active
+                .into_iter()
+                .map(|(recipient, _)| (recipient, packet.clone()))
+                .collect(),
+        );
+    }
 }
 
 impl EaglerPlayerTextures {
@@ -1019,6 +1479,28 @@ mod tests {
     };
     use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
 
+    fn active_voice_player(
+        uuid: Uuid,
+        session_id: Uuid,
+        username: &str,
+    ) -> (ActiveEaglerPlayer, mpsc::Receiver<Vec<u8>>) {
+        let (voice_sender, voice_receiver) = mpsc::channel(MAX_QUEUED_VOICE_PACKETS);
+        (
+            ActiveEaglerPlayer {
+                session_id,
+                username: username.to_owned(),
+                textures: EaglerPlayerTextures::default_for(&uuid),
+                voice_sender: Some(voice_sender),
+                voice_active: true,
+                voice_peers: HashMap::new(),
+                voice_connect_rate: VoiceRateLimit::default(),
+                voice_request_rate: VoiceRateLimit::default(),
+                voice_signal_rate: VoiceRateLimit::default(),
+            },
+            voice_receiver,
+        )
+    }
+
     #[test]
     fn proxy_protocol_formats_both_address_families() {
         let source = "192.0.2.1:43210".parse().unwrap();
@@ -1112,9 +1594,10 @@ mod tests {
         let mut request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
         request.extend_from_slice(&[0; 16]);
 
-        let outcome = handle_eagler_v5_injected_message(&request, &HashMap::new())
-            .unwrap()
-            .unwrap();
+        let outcome =
+            handle_eagler_v5_injected_message(&request, &mut HashMap::new(), None, Uuid::nil())
+                .unwrap()
+                .unwrap();
         assert_eq!(outcome.responses, vec![vec![0xee, 0x05, 0x07, 0, 0]]);
         assert!(outcome.unsupported_packet_ids.is_empty());
     }
@@ -1131,9 +1614,10 @@ mod tests {
         request.push(0x07);
         request.extend_from_slice(&[0; 16]);
 
-        let outcome = handle_eagler_v5_injected_message(&request, &HashMap::new())
-            .unwrap()
-            .unwrap();
+        let outcome =
+            handle_eagler_v5_injected_message(&request, &mut HashMap::new(), None, Uuid::nil())
+                .unwrap()
+                .unwrap();
         assert_eq!(outcome.responses, vec![vec![0xee, 0x05, 0x07, 0, 0]]);
     }
 
@@ -1146,19 +1630,108 @@ mod tests {
             4,
             3,
         ];
-        assert!(handle_eagler_v5_injected_message(&request, &HashMap::new()).is_err());
+        assert!(
+            handle_eagler_v5_injected_message(&request, &mut HashMap::new(), None, Uuid::nil())
+                .is_err()
+        );
     }
 
     #[test]
     fn keeps_unsupported_v5_messages_off_the_minecraft_stream() {
         let outcome = handle_eagler_v5_injected_message(
-            &[EAGLER_INJECTED_MESSAGE_MARKER, 0x06],
-            &HashMap::new(),
+            &[EAGLER_INJECTED_MESSAGE_MARKER, 0x15],
+            &mut HashMap::new(),
+            None,
+            Uuid::nil(),
         )
         .unwrap()
         .unwrap();
         assert!(outcome.responses.is_empty());
-        assert_eq!(outcome.unsupported_packet_ids, vec![0x06]);
+        assert_eq!(outcome.unsupported_packet_ids, vec![0x15]);
+    }
+
+    #[test]
+    fn relays_voice_signaling_only_after_reciprocal_peer_requests() {
+        let first_uuid = Uuid::from_bytes([1; 16]);
+        let second_uuid = Uuid::from_bytes([2; 16]);
+        let first_session = Uuid::new_v4();
+        let second_session = Uuid::new_v4();
+        let (first, mut first_receiver) = active_voice_player(first_uuid, first_session, "First");
+        let (second, mut second_receiver) =
+            active_voice_player(second_uuid, second_session, "Second");
+        let mut players = HashMap::from([(first_uuid, first), (second_uuid, second)]);
+
+        let mut request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x06];
+        request.extend_from_slice(second_uuid.as_bytes());
+        let outcome = handle_eagler_v5_injected_message(
+            &request,
+            &mut players,
+            Some(first_uuid),
+            first_session,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(outcome.voice_forwards.is_empty());
+
+        let mut ice = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x0a];
+        ice.extend_from_slice(second_uuid.as_bytes());
+        protocol::write_varint(&mut ice, 1);
+        ice.push(0x55);
+        let outcome =
+            handle_eagler_v5_injected_message(&ice, &mut players, Some(first_uuid), first_session)
+                .unwrap()
+                .unwrap();
+        assert!(outcome.voice_forwards.is_empty());
+
+        let mut reciprocal = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x06];
+        reciprocal.extend_from_slice(first_uuid.as_bytes());
+        let outcome = handle_eagler_v5_injected_message(
+            &reciprocal,
+            &mut players,
+            Some(second_uuid),
+            second_session,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            outcome.responses,
+            vec![voice_peer_packet(0x07, first_uuid, true)]
+        );
+        send_voice_forwards(&players, outcome.voice_forwards);
+        assert_eq!(
+            first_receiver.try_recv().unwrap(),
+            voice_peer_packet(0x07, second_uuid, false)
+        );
+
+        let outcome =
+            handle_eagler_v5_injected_message(&ice, &mut players, Some(first_uuid), first_session)
+                .unwrap()
+                .unwrap();
+        send_voice_forwards(&players, outcome.voice_forwards);
+        assert_eq!(
+            second_receiver.try_recv().unwrap(),
+            voice_signal_packet(0x0a, first_uuid, &[0x55])
+        );
+
+        let mut disconnect = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x09];
+        disconnect.extend_from_slice(second_uuid.as_bytes());
+        let outcome = handle_eagler_v5_injected_message(
+            &disconnect,
+            &mut players,
+            Some(first_uuid),
+            first_session,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            outcome.responses,
+            vec![voice_uuid_packet(0x09, second_uuid)]
+        );
+        send_voice_forwards(&players, outcome.voice_forwards);
+        assert_eq!(
+            second_receiver.try_recv().unwrap(),
+            voice_uuid_packet(0x09, first_uuid)
+        );
     }
 
     #[test]
@@ -1185,39 +1758,54 @@ mod tests {
             uuid,
             ActiveEaglerPlayer {
                 session_id,
+                username: "Player".to_owned(),
                 textures,
+                voice_sender: None,
+                voice_active: false,
+                voice_peers: HashMap::new(),
+                voice_connect_rate: VoiceRateLimit::default(),
+                voice_request_rate: VoiceRateLimit::default(),
+                voice_signal_rate: VoiceRateLimit::default(),
             },
         )]);
 
         let mut skin_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x01, 0x07];
         skin_request.extend_from_slice(uuid.as_bytes());
-        let skin_response = handle_eagler_v5_injected_message(&skin_request, &players)
-            .unwrap()
-            .unwrap()
-            .responses
-            .remove(0);
+        let mut players = players;
+        let skin_response =
+            handle_eagler_v5_injected_message(&skin_request, &mut players, Some(uuid), session_id)
+                .unwrap()
+                .unwrap()
+                .responses
+                .remove(0);
         let mut expected_skin = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x02, 0x07, 0x81];
         expected_skin.extend_from_slice(&skin_pixels);
         assert_eq!(skin_response, expected_skin);
 
         let mut cape_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x02, 0x07];
         cape_request.extend_from_slice(uuid.as_bytes());
-        let cape_response = handle_eagler_v5_injected_message(&cape_request, &players)
-            .unwrap()
-            .unwrap()
-            .responses
-            .remove(0);
+        let cape_response =
+            handle_eagler_v5_injected_message(&cape_request, &mut players, Some(uuid), session_id)
+                .unwrap()
+                .unwrap()
+                .responses
+                .remove(0);
         let mut expected_cape = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x04, 0x07];
         expected_cape.extend_from_slice(&cape_pixels);
         assert_eq!(cape_response, expected_cape);
 
         let mut textures_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
         textures_request.extend_from_slice(uuid.as_bytes());
-        let textures_response = handle_eagler_v5_injected_message(&textures_request, &players)
-            .unwrap()
-            .unwrap()
-            .responses
-            .remove(0);
+        let textures_response = handle_eagler_v5_injected_message(
+            &textures_request,
+            &mut players,
+            Some(uuid),
+            session_id,
+        )
+        .unwrap()
+        .unwrap()
+        .responses
+        .remove(0);
         let mut expected_textures = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x05, 0x07];
         protocol::write_varint(&mut expected_textures, -130);
         protocol::write_varint(&mut expected_textures, -1);
