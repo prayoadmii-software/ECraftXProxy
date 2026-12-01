@@ -66,9 +66,12 @@ Eagler protocol V5 also has injected messages that are not Minecraft packets:
 they start with `0xEE`. In particular, `0xEE 0x03` is a V5 skin/texture lookup
 used by the player list, not Minecraft packet ID 494. ECraftXProxy handles V5
 skin/cape lookups and EaglerXServer-style batched `0xEE 0xFF` messages locally,
-without sending them to the Java backend. Since this standalone proxy has no
-Eagler skin service, it replies with the default Steve or Alex skin and no cape;
-other Eagler-only injected features are not bridged.
+without sending them to the Java backend. It reads V5 `skin_v2` and `cape_v1`
+profile data during login and serves those textures to other currently connected
+Eaglercraft V5 players by UUID. Textures are kept in memory only for the active
+session; missing profiles fall back to the default Steve or Alex skin and no
+cape. Skin data is not synchronized with Java/Vanilla players or the backend,
+and other Eagler-only injected features are not bridged.
 This follows the separation used by
 [EaglerXServer's injected-message handler](https://github.com/lax1dude/eaglerxserver/blob/3822c777a960a15e519372399ccfda9190ad73ae/core/src/main/java/net/lax1dude/eaglercraft/backend/server/base/pipeline/EaglerInjectedMessageHandler.java)
 and its [V5 packet definitions](https://github.com/lax1dude/eaglerxserver/blob/3822c777a960a15e519372399ccfda9190ad73ae/protocol-game/src/main/java/net/lax1dude/eaglercraft/v1_8/socket/protocol/GamePluginMessageProtocol.java).

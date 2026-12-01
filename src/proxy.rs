@@ -22,28 +22,58 @@ use axum::{
 use futures_util::SinkExt;
 use ipnet::IpNet;
 use std::{
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::tcp::{OwnedReadHalf, OwnedWriteHalf},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore},
 };
 use tracing::{debug, info, warn};
+use uuid::Uuid;
 
 const MAX_WEBSOCKET_MESSAGE: usize = 2 * 1024 * 1024;
 const MAX_BUFFERED_BACKEND_DATA: usize = 4 * 1024 * 1024;
 const EAGLER_INJECTED_MESSAGE_MARKER: u8 = 0xee;
 const EAGLER_V5_MULTI_PACKET_MARKER: u8 = 0xff;
+const EAGLER_PROFILE_DATA_PACKET: u8 = 0x07;
 const MAX_EAGLER_INJECTED_MESSAGE_SIZE: usize = 32 * 1024;
 const MAX_EAGLER_INJECTED_PACKETS: usize = 1024;
+const MAX_EAGLER_PROFILE_DATA_ENTRIES: usize = 8;
+const EAGLER_CUSTOM_SKIN_SIZE: usize = 12_288;
+const EAGLER_CUSTOM_CAPE_SIZE: usize = 1_173;
 
 #[derive(Clone)]
 struct AppState {
     config: Arc<Config>,
     listening_addr: SocketAddr,
     connections: Arc<Semaphore>,
+    eagler_players: Arc<RwLock<HashMap<Uuid, ActiveEaglerPlayer>>>,
+}
+
+struct ActiveEaglerPlayer {
+    session_id: Uuid,
+    textures: EaglerPlayerTextures,
+}
+
+#[derive(Clone)]
+struct EaglerPlayerTextures {
+    skin: EaglerSkin,
+    cape: EaglerCape,
+}
+
+#[derive(Clone)]
+enum EaglerSkin {
+    Preset(i32),
+    Custom { model_id: u8, pixels: Vec<u8> },
+}
+
+#[derive(Clone)]
+enum EaglerCape {
+    Preset(i32),
+    Custom(Vec<u8>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +89,7 @@ pub fn router(config: Arc<Config>, listening_addr: SocketAddr) -> Router {
         connections: Arc::new(Semaphore::new(config.max_connections)),
         config,
         listening_addr,
+        eagler_players: Arc::new(RwLock::new(HashMap::new())),
     };
     Router::new()
         .route("/", any(websocket_handler))
@@ -224,6 +255,10 @@ async fn handle_connection(
     let mut backend_writer: Option<OwnedWriteHalf> = None;
     let mut backend_buffer = Vec::new();
     let mut compression_threshold = None;
+    let session_id = Uuid::new_v4();
+    let mut active_eagler_uuid = None;
+    let mut player_textures = None;
+    let mut profile_data_keys = HashSet::new();
 
     'session: loop {
         let mut read_buffer = [0u8; 16 * 1024];
@@ -318,6 +353,19 @@ async fn handle_connection(
                                 {
                                     break;
                                 }
+                                if eagler_protocol == 5 {
+                                    let uuid = offline_uuid(&username);
+                                    let textures = EaglerPlayerTextures::default_for(&uuid);
+                                    state.eagler_players.write().await.insert(
+                                        uuid,
+                                        ActiveEaglerPlayer {
+                                            session_id,
+                                            textures: textures.clone(),
+                                        },
+                                    );
+                                    active_eagler_uuid = Some(uuid);
+                                    player_textures = Some(textures);
+                                }
                                 match connect_backend(
                                     &state,
                                     client,
@@ -350,7 +398,30 @@ async fn handle_connection(
                             Phase::BackendLogin => {
                                 // The Eagler login flow may send profile data while the
                                 // corresponding Java login is still in progress.
-                                if payload.first() == Some(&0x07) {
+                                if payload.first() == Some(&EAGLER_PROFILE_DATA_PACKET) {
+                                    if selected_eagler_protocol == Some(5) {
+                                        let Some(uuid) = active_eagler_uuid else {
+                                            break;
+                                        };
+                                        let Some(textures) = player_textures.as_mut() else {
+                                            break;
+                                        };
+                                        if let Err(error) = parse_eagler_v5_profile_data(
+                                            payload,
+                                            uuid,
+                                            textures,
+                                            &mut profile_data_keys,
+                                        ) {
+                                            warn!(%client, %error, "invalid Eagler profile data");
+                                            break 'session;
+                                        }
+                                        let mut players = state.eagler_players.write().await;
+                                        if let Some(player) = players.get_mut(&uuid)
+                                            && player.session_id == session_id
+                                        {
+                                            player.textures = textures.clone();
+                                        }
+                                    }
                                     continue;
                                 }
                             }
@@ -358,7 +429,11 @@ async fn handle_connection(
                                 if selected_eagler_protocol == Some(5)
                                     && payload.first() == Some(&EAGLER_INJECTED_MESSAGE_MARKER)
                                 {
-                                    let outcome = match handle_eagler_v5_injected_message(payload) {
+                                    let outcome = {
+                                        let players = state.eagler_players.read().await;
+                                        handle_eagler_v5_injected_message(payload, &players)
+                                    };
+                                    let outcome = match outcome {
                                         Ok(Some(outcome)) => outcome,
                                         Ok(None) => continue,
                                         Err(error) => {
@@ -537,6 +612,15 @@ async fn handle_connection(
             }
         }
     }
+    if let Some(uuid) = active_eagler_uuid {
+        let mut players = state.eagler_players.write().await;
+        if players
+            .get(&uuid)
+            .is_some_and(|player| player.session_id == session_id)
+        {
+            players.remove(&uuid);
+        }
+    }
     let _ = websocket.close().await;
 }
 
@@ -659,6 +743,7 @@ struct EaglerInjectedMessageOutcome {
 
 fn handle_eagler_v5_injected_message(
     payload: &[u8],
+    players: &HashMap<Uuid, ActiveEaglerPlayer>,
 ) -> Result<Option<EaglerInjectedMessageOutcome>> {
     if payload.first() != Some(&EAGLER_INJECTED_MESSAGE_MARKER) {
         return Ok(None);
@@ -700,14 +785,14 @@ fn handle_eagler_v5_injected_message(
             let packet = body
                 .get(offset..end)
                 .context("truncated Eagler multi-packet body")?;
-            handle_eagler_v5_packet(packet, &mut outcome)?;
+            handle_eagler_v5_packet(packet, &mut outcome, players)?;
             offset = end;
         }
         if offset != body.len() {
             bail!("unexpected trailing bytes in Eagler multi-packet");
         }
     } else {
-        handle_eagler_v5_packet(body, &mut outcome)?;
+        handle_eagler_v5_packet(body, &mut outcome, players)?;
     }
 
     Ok(Some(outcome))
@@ -716,6 +801,7 @@ fn handle_eagler_v5_injected_message(
 fn handle_eagler_v5_packet(
     packet: &[u8],
     outcome: &mut EaglerInjectedMessageOutcome,
+    players: &HashMap<Uuid, ActiveEaglerPlayer>,
 ) -> Result<()> {
     let packet_id = *packet.first().context("missing Eagler V5 packet ID")?;
     if !(1..=3).contains(&packet_id) {
@@ -737,20 +823,181 @@ fn handle_eagler_v5_packet(
         bail!("Eagler skin request must contain exactly 16 UUID bytes");
     }
 
-    let skin_id = default_eagler_skin_id(uuid);
-    let (response_id, response_fields) = match packet_id {
-        1 => (1, vec![skin_id]),
-        2 => (3, vec![0]),
-        3 => (5, vec![skin_id, 0]),
+    let target_uuid = Uuid::from_slice(uuid).context("invalid UUID in Eagler skin request")?;
+    let fallback = EaglerPlayerTextures::default_for(&target_uuid);
+    let textures = players
+        .get(&target_uuid)
+        .map(|player| &player.textures)
+        .unwrap_or(&fallback);
+    let response = match packet_id {
+        1 => textures.skin_response(request_id),
+        2 => textures.cape_response(request_id),
+        3 => textures.texture_response(request_id),
         _ => unreachable!("only Eagler skin request IDs are handled"),
     };
-    let mut response = vec![EAGLER_INJECTED_MESSAGE_MARKER, response_id];
-    protocol::write_varint(&mut response, request_id);
-    for field in response_fields {
-        protocol::write_varint(&mut response, field);
-    }
     outcome.responses.push(response);
     Ok(())
+}
+
+impl EaglerPlayerTextures {
+    fn default_for(uuid: &Uuid) -> Self {
+        Self {
+            skin: EaglerSkin::Preset(default_eagler_skin_id(uuid.as_bytes())),
+            cape: EaglerCape::Preset(0),
+        }
+    }
+
+    fn skin_response(&self, request_id: i32) -> Vec<u8> {
+        match &self.skin {
+            EaglerSkin::Preset(skin_id) => {
+                let mut response = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x01];
+                protocol::write_varint(&mut response, request_id);
+                protocol::write_varint(&mut response, *skin_id);
+                response
+            }
+            EaglerSkin::Custom { model_id, pixels } => {
+                let mut response = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x02];
+                protocol::write_varint(&mut response, request_id);
+                response.push(*model_id);
+                response.extend_from_slice(pixels);
+                response
+            }
+        }
+    }
+
+    fn cape_response(&self, request_id: i32) -> Vec<u8> {
+        match &self.cape {
+            EaglerCape::Preset(cape_id) => {
+                let mut response = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03];
+                protocol::write_varint(&mut response, request_id);
+                protocol::write_varint(&mut response, *cape_id);
+                response
+            }
+            EaglerCape::Custom(pixels) => {
+                let mut response = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x04];
+                protocol::write_varint(&mut response, request_id);
+                response.extend_from_slice(pixels);
+                response
+            }
+        }
+    }
+
+    fn texture_response(&self, request_id: i32) -> Vec<u8> {
+        let mut response = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x05];
+        protocol::write_varint(&mut response, request_id);
+        let skin_id = match &self.skin {
+            EaglerSkin::Preset(skin_id) => *skin_id,
+            EaglerSkin::Custom { model_id, .. } => -i32::from(*model_id) - 1,
+        };
+        let cape_id = match &self.cape {
+            EaglerCape::Preset(cape_id) => *cape_id,
+            EaglerCape::Custom(_) => -1,
+        };
+        protocol::write_varint(&mut response, skin_id);
+        protocol::write_varint(&mut response, cape_id);
+        if let EaglerSkin::Custom { pixels, .. } = &self.skin {
+            response.extend_from_slice(pixels);
+        }
+        if let EaglerCape::Custom(pixels) = &self.cape {
+            response.extend_from_slice(pixels);
+        }
+        response
+    }
+}
+
+fn parse_eagler_v5_profile_data(
+    payload: &[u8],
+    uuid: Uuid,
+    textures: &mut EaglerPlayerTextures,
+    seen_keys: &mut HashSet<Vec<u8>>,
+) -> Result<()> {
+    if payload.first() != Some(&EAGLER_PROFILE_DATA_PACKET) {
+        bail!("expected an Eagler profile-data packet");
+    }
+    let count = *payload
+        .get(1)
+        .context("missing Eagler profile-data entry count")? as usize;
+    if count > MAX_EAGLER_PROFILE_DATA_ENTRIES {
+        bail!("Eagler profile-data entry count exceeds {MAX_EAGLER_PROFILE_DATA_ENTRIES}");
+    }
+    let mut offset = 2usize;
+    for _ in 0..count {
+        let key_length = *payload
+            .get(offset)
+            .context("truncated Eagler profile-data key length")? as usize;
+        offset += 1;
+        if key_length == 0 {
+            bail!("Eagler profile-data key cannot be empty");
+        }
+        let key_end = offset
+            .checked_add(key_length)
+            .context("Eagler profile-data key length overflow")?;
+        let key = payload
+            .get(offset..key_end)
+            .context("truncated Eagler profile-data key")?;
+        if !key.is_ascii() {
+            bail!("Eagler profile-data key must be ASCII");
+        }
+        offset = key_end;
+        if !seen_keys.insert(key.to_vec()) {
+            bail!("duplicate Eagler profile-data key");
+        }
+        let length_bytes = payload
+            .get(offset..offset + 2)
+            .context("truncated Eagler profile-data value length")?;
+        let value_length = u16::from_be_bytes([length_bytes[0], length_bytes[1]]) as usize;
+        offset += 2;
+        let value_end = offset
+            .checked_add(value_length)
+            .context("Eagler profile-data value length overflow")?;
+        let value = payload
+            .get(offset..value_end)
+            .context("truncated Eagler profile-data value")?;
+        offset = value_end;
+        match key {
+            b"skin_v2" => textures.skin = parse_eagler_skin_v2(&uuid, value),
+            b"cape_v1" => textures.cape = parse_eagler_cape_v1(value),
+            _ => {}
+        }
+    }
+    if offset != payload.len() {
+        bail!("unexpected trailing bytes in Eagler profile-data packet");
+    }
+    Ok(())
+}
+
+fn parse_eagler_skin_v2(uuid: &Uuid, data: &[u8]) -> EaglerSkin {
+    match (data.first(), data.len()) {
+        (Some(0x01), 5) => EaglerSkin::Preset(i32::from_be_bytes([
+            data[1] & 0x7f,
+            data[2],
+            data[3],
+            data[4],
+        ])),
+        (Some(0x02), length) if length == 2 + EAGLER_CUSTOM_SKIN_SIZE => {
+            let model_id = (data[1] & 0x7f).min(0x7e) | 0x80;
+            EaglerSkin::Custom {
+                model_id,
+                pixels: data[2..].to_vec(),
+            }
+        }
+        _ => EaglerSkin::Preset(default_eagler_skin_id(uuid.as_bytes())),
+    }
+}
+
+fn parse_eagler_cape_v1(data: &[u8]) -> EaglerCape {
+    match (data.first(), data.len()) {
+        (Some(0x01), 5) => EaglerCape::Preset(i32::from_be_bytes([
+            data[1] & 0x7f,
+            data[2],
+            data[3],
+            data[4],
+        ])),
+        (Some(0x02), length) if length == 1 + EAGLER_CUSTOM_CAPE_SIZE => {
+            EaglerCape::Custom(data[1..].to_vec())
+        }
+        _ => EaglerCape::Preset(0),
+    }
 }
 
 fn default_eagler_skin_id(uuid: &[u8]) -> i32 {
@@ -865,7 +1112,7 @@ mod tests {
         let mut request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
         request.extend_from_slice(&[0; 16]);
 
-        let outcome = handle_eagler_v5_injected_message(&request)
+        let outcome = handle_eagler_v5_injected_message(&request, &HashMap::new())
             .unwrap()
             .unwrap();
         assert_eq!(outcome.responses, vec![vec![0xee, 0x05, 0x07, 0, 0]]);
@@ -884,7 +1131,7 @@ mod tests {
         request.push(0x07);
         request.extend_from_slice(&[0; 16]);
 
-        let outcome = handle_eagler_v5_injected_message(&request)
+        let outcome = handle_eagler_v5_injected_message(&request, &HashMap::new())
             .unwrap()
             .unwrap();
         assert_eq!(outcome.responses, vec![vec![0xee, 0x05, 0x07, 0, 0]]);
@@ -899,16 +1146,84 @@ mod tests {
             4,
             3,
         ];
-        assert!(handle_eagler_v5_injected_message(&request).is_err());
+        assert!(handle_eagler_v5_injected_message(&request, &HashMap::new()).is_err());
     }
 
     #[test]
     fn keeps_unsupported_v5_messages_off_the_minecraft_stream() {
-        let outcome = handle_eagler_v5_injected_message(&[EAGLER_INJECTED_MESSAGE_MARKER, 0x06])
-            .unwrap()
-            .unwrap();
+        let outcome = handle_eagler_v5_injected_message(
+            &[EAGLER_INJECTED_MESSAGE_MARKER, 0x06],
+            &HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
         assert!(outcome.responses.is_empty());
         assert_eq!(outcome.unsupported_packet_ids, vec![0x06]);
+    }
+
+    #[test]
+    fn serves_uploaded_v5_skin_and_cape_to_uuid_lookups() {
+        let uuid = Uuid::from_bytes([1; 16]);
+        let skin_pixels = vec![0x5a; EAGLER_CUSTOM_SKIN_SIZE];
+        let cape_pixels = vec![0x7b; EAGLER_CUSTOM_CAPE_SIZE];
+        let mut profile = vec![EAGLER_PROFILE_DATA_PACKET, 2];
+        profile.push(b"skin_v2".len() as u8);
+        profile.extend_from_slice(b"skin_v2");
+        profile.extend_from_slice(&((skin_pixels.len() + 2) as u16).to_be_bytes());
+        profile.extend_from_slice(&[0x02, 0x01]);
+        profile.extend_from_slice(&skin_pixels);
+        profile.push(b"cape_v1".len() as u8);
+        profile.extend_from_slice(b"cape_v1");
+        profile.extend_from_slice(&((cape_pixels.len() + 1) as u16).to_be_bytes());
+        profile.push(0x02);
+        profile.extend_from_slice(&cape_pixels);
+
+        let session_id = Uuid::new_v4();
+        let mut textures = EaglerPlayerTextures::default_for(&uuid);
+        parse_eagler_v5_profile_data(&profile, uuid, &mut textures, &mut HashSet::new()).unwrap();
+        let players = HashMap::from([(
+            uuid,
+            ActiveEaglerPlayer {
+                session_id,
+                textures,
+            },
+        )]);
+
+        let mut skin_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x01, 0x07];
+        skin_request.extend_from_slice(uuid.as_bytes());
+        let skin_response = handle_eagler_v5_injected_message(&skin_request, &players)
+            .unwrap()
+            .unwrap()
+            .responses
+            .remove(0);
+        let mut expected_skin = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x02, 0x07, 0x81];
+        expected_skin.extend_from_slice(&skin_pixels);
+        assert_eq!(skin_response, expected_skin);
+
+        let mut cape_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x02, 0x07];
+        cape_request.extend_from_slice(uuid.as_bytes());
+        let cape_response = handle_eagler_v5_injected_message(&cape_request, &players)
+            .unwrap()
+            .unwrap()
+            .responses
+            .remove(0);
+        let mut expected_cape = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x04, 0x07];
+        expected_cape.extend_from_slice(&cape_pixels);
+        assert_eq!(cape_response, expected_cape);
+
+        let mut textures_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
+        textures_request.extend_from_slice(uuid.as_bytes());
+        let textures_response = handle_eagler_v5_injected_message(&textures_request, &players)
+            .unwrap()
+            .unwrap()
+            .responses
+            .remove(0);
+        let mut expected_textures = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x05, 0x07];
+        protocol::write_varint(&mut expected_textures, -130);
+        protocol::write_varint(&mut expected_textures, -1);
+        expected_textures.extend_from_slice(&skin_pixels);
+        expected_textures.extend_from_slice(&cape_pixels);
+        assert_eq!(textures_response, expected_textures);
     }
 
     #[tokio::test]
