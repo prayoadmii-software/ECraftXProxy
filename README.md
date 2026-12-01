@@ -33,3 +33,15 @@
 ## **Coming Soon**
 
 - **Paper Plugin (So You Don't Need To Force Your Entire Server To Have HAProxy Enabled Just To Get Eaglercraft Player IP)**
+
+## **Building**
+
+**Building The Proxy Locally You Need To Have Rust And Cargo (No Rust Install Tutorial Here Sorry!)**
+
+**Build Command (You May Wish To Run `cargo clean` First For Full Build)**
+
+```sh
+cargo build --release
+```
+
+**Output File Should Be In `target/release`**
