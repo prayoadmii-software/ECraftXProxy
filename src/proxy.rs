@@ -320,6 +320,33 @@ async fn handle_connection(
                 match message {
                     Message::Binary(payload) => {
                         let payload = payload.as_ref();
+                        if matches!(phase, Phase::BackendLogin | Phase::Play)
+                            && selected_eagler_protocol == Some(5)
+                            && payload.first() == Some(&EAGLER_PROFILE_DATA_PACKET)
+                        {
+                            let Some(uuid) = active_eagler_uuid else {
+                                break;
+                            };
+                            let Some(textures) = player_textures.as_mut() else {
+                                break;
+                            };
+                            if let Err(error) = parse_eagler_v5_profile_data(
+                                payload,
+                                uuid,
+                                textures,
+                                &mut profile_data_keys,
+                            ) {
+                                warn!(%client, %error, "invalid Eagler profile data");
+                                break 'session;
+                            }
+                            let mut players = state.eagler_players.write().await;
+                            if let Some(player) = players.get_mut(&uuid)
+                                && player.session_id == session_id
+                            {
+                                player.textures = textures.clone();
+                            }
+                            continue;
+                        }
                         match phase {
                             Phase::ClientHandshake => {
                                 let protocol = match protocol::parse_client_protocol(
@@ -454,34 +481,6 @@ async fn handle_connection(
                                 }
                             }
                             Phase::BackendLogin => {
-                                // The Eagler login flow may send profile data while the
-                                // corresponding Java login is still in progress.
-                                if payload.first() == Some(&EAGLER_PROFILE_DATA_PACKET) {
-                                    if selected_eagler_protocol == Some(5) {
-                                        let Some(uuid) = active_eagler_uuid else {
-                                            break;
-                                        };
-                                        let Some(textures) = player_textures.as_mut() else {
-                                            break;
-                                        };
-                                        if let Err(error) = parse_eagler_v5_profile_data(
-                                            payload,
-                                            uuid,
-                                            textures,
-                                            &mut profile_data_keys,
-                                        ) {
-                                            warn!(%client, %error, "invalid Eagler profile data");
-                                            break 'session;
-                                        }
-                                        let mut players = state.eagler_players.write().await;
-                                        if let Some(player) = players.get_mut(&uuid)
-                                            && player.session_id == session_id
-                                        {
-                                            player.textures = textures.clone();
-                                        }
-                                    }
-                                    continue;
-                                }
                             }
                             Phase::Play => {
                                 if selected_eagler_protocol == Some(5)
@@ -1914,12 +1913,23 @@ mod tests {
         let play = websocket.next().await.unwrap().unwrap().into_data();
         assert_eq!(play.as_ref(), &[0x26, 0x01]);
 
+        let skin_pixels = vec![0x5a; EAGLER_CUSTOM_SKIN_SIZE];
+        let mut profile = vec![EAGLER_PROFILE_DATA_PACKET, 1, b"skin_v2".len() as u8];
+        profile.extend_from_slice(b"skin_v2");
+        profile.extend_from_slice(&((skin_pixels.len() + 2) as u16).to_be_bytes());
+        profile.extend_from_slice(&[0x02, 0x00]);
+        profile.extend_from_slice(&skin_pixels);
+        websocket
+            .send(ClientMessage::Binary(profile.into()))
+            .await
+            .unwrap();
         websocket
             .send(ClientMessage::Binary(vec![0x13, 0x07].into()))
             .await
             .unwrap();
+        let player_uuid = offline_uuid("Player");
         let mut texture_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
-        texture_request.extend_from_slice(&[0; 16]);
+        texture_request.extend_from_slice(player_uuid.as_bytes());
         websocket
             .send(ClientMessage::Binary(texture_request.into()))
             .await
@@ -1930,7 +1940,22 @@ mod tests {
             .unwrap()
             .unwrap()
             .into_data();
-        assert_eq!(texture_response.as_ref(), &[0xee, 0x05, 0x07, 0, 0]);
+        assert_eq!(&texture_response[..2], &[0xee, 0x05]);
+        let (request_id, request_id_length) =
+            protocol::read_varint(&texture_response[2..]).unwrap();
+        assert_eq!(request_id, 7);
+        let skin_id_offset = 2 + request_id_length;
+        let (skin_id, skin_id_length) =
+            protocol::read_varint(&texture_response[skin_id_offset..]).unwrap();
+        assert_eq!(skin_id, -129);
+        let cape_id_offset = skin_id_offset + skin_id_length;
+        let (cape_id, cape_id_length) =
+            protocol::read_varint(&texture_response[cape_id_offset..]).unwrap();
+        assert_eq!(cape_id, 0);
+        assert_eq!(
+            &texture_response[cape_id_offset + cape_id_length..],
+            skin_pixels
+        );
         backend_task.await.unwrap();
         proxy_task.abort();
     }
