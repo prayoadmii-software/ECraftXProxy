@@ -1377,10 +1377,57 @@ fn parse_eagler_v5_profile_data(
     let count = *payload
         .get(1)
         .context("missing Eagler profile-data entry count")? as usize;
-    if count > MAX_EAGLER_PROFILE_DATA_ENTRIES {
-        bail!("Eagler profile-data entry count exceeds {MAX_EAGLER_PROFILE_DATA_ENTRIES}");
+    let bundled_error = if count <= MAX_EAGLER_PROFILE_DATA_ENTRIES {
+        let mut bundled_textures = textures.clone();
+        let mut bundled_keys = seen_keys.clone();
+        match parse_eagler_profile_data_entries(
+            payload,
+            2,
+            count,
+            &uuid,
+            &mut bundled_textures,
+            &mut bundled_keys,
+        ) {
+            Ok(()) => {
+                *textures = bundled_textures;
+                *seen_keys = bundled_keys;
+                return Ok(());
+            }
+            Err(error) => error,
+        }
+    } else {
+        anyhow::Error::msg(format!(
+            "Eagler profile-data entry count exceeds {MAX_EAGLER_PROFILE_DATA_ENTRIES}"
+        ))
+    };
+
+    let mut legacy_textures = textures.clone();
+    let mut legacy_keys = seen_keys.clone();
+    if parse_eagler_profile_data_entries(
+        payload,
+        1,
+        1,
+        &uuid,
+        &mut legacy_textures,
+        &mut legacy_keys,
+    )
+    .is_ok()
+    {
+        *textures = legacy_textures;
+        *seen_keys = legacy_keys;
+        return Ok(());
     }
-    let mut offset = 2usize;
+    Err(bundled_error)
+}
+
+fn parse_eagler_profile_data_entries(
+    payload: &[u8],
+    mut offset: usize,
+    count: usize,
+    uuid: &Uuid,
+    textures: &mut EaglerPlayerTextures,
+    seen_keys: &mut HashSet<Vec<u8>>,
+) -> Result<()> {
     for _ in 0..count {
         let key_length = *payload
             .get(offset)
@@ -1402,11 +1449,14 @@ fn parse_eagler_v5_profile_data(
         if !seen_keys.insert(key.to_vec()) {
             bail!("duplicate Eagler profile-data key");
         }
+        let length_end = offset
+            .checked_add(2)
+            .context("Eagler profile-data value length overflow")?;
         let length_bytes = payload
-            .get(offset..offset + 2)
+            .get(offset..length_end)
             .context("truncated Eagler profile-data value length")?;
         let value_length = u16::from_be_bytes([length_bytes[0], length_bytes[1]]) as usize;
-        offset += 2;
+        offset = length_end;
         let value_end = offset
             .checked_add(value_length)
             .context("Eagler profile-data value length overflow")?;
@@ -1415,7 +1465,7 @@ fn parse_eagler_v5_profile_data(
             .context("truncated Eagler profile-data value")?;
         offset = value_end;
         match key {
-            b"skin_v2" => textures.skin = parse_eagler_skin_v2(&uuid, value),
+            b"skin_v2" => textures.skin = parse_eagler_skin_v2(uuid, value),
             b"cape_v1" => textures.cape = parse_eagler_cape_v1(value),
             _ => {}
         }
@@ -1732,6 +1782,22 @@ mod tests {
             second_receiver.try_recv().unwrap(),
             voice_uuid_packet(0x09, first_uuid)
         );
+    }
+
+    #[test]
+    fn accepts_legacy_single_entry_v5_profile_data() {
+        let uuid = Uuid::from_bytes([1; 16]);
+        let mut profile = vec![EAGLER_PROFILE_DATA_PACKET, b"skin_v2".len() as u8];
+        profile.extend_from_slice(b"skin_v2");
+        profile.extend_from_slice(&5u16.to_be_bytes());
+        profile.extend_from_slice(&[0x01, 0, 0, 0, 1]);
+
+        let mut textures = EaglerPlayerTextures::default_for(&uuid);
+        let mut seen_keys = HashSet::new();
+        parse_eagler_v5_profile_data(&profile, uuid, &mut textures, &mut seen_keys).unwrap();
+
+        assert!(matches!(textures.skin, EaglerSkin::Preset(1)));
+        assert!(seen_keys.contains(b"skin_v2".as_slice()));
     }
 
     #[test]
