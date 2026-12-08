@@ -15,6 +15,8 @@ pub enum ProxyProtocolVersion {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub listen_addr: String,
+    pub advertised_ip: String,
+    pub advertised_name: String,
     pub backend_addr: String,
     pub virtual_host: String,
     pub server_verify_code: String,
@@ -34,6 +36,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             listen_addr: "0.0.0.0:8081".to_owned(),
+            advertised_ip: String::new(),
+            advertised_name: String::new(),
             backend_addr: "127.0.0.1:25565".to_owned(),
             virtual_host: "localhost".to_owned(),
             server_verify_code: String::new(),
@@ -68,6 +72,12 @@ impl Config {
         self.backend_addr
             .parse::<SocketAddr>()
             .context("backend_addr must be a socket address such as 127.0.0.1:25565")?;
+        if self.advertised_ip.len() > 2048 || self.advertised_ip.chars().any(char::is_control) {
+            bail!("advertised_ip must be no more than 2048 characters without control characters");
+        }
+        if self.advertised_name.len() > 255 || self.advertised_name.chars().any(char::is_control) {
+            bail!("advertised_name must be no more than 255 characters without control characters");
+        }
         if self.virtual_host.is_empty()
             || self.virtual_host.len() > 255
             || self.virtual_host.chars().any(char::is_control)

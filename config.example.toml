@@ -1,6 +1,16 @@
 # WebSocket listener for Eaglercraft clients.
 listen_addr = "0.0.0.0:29954"
 
+# Advertised IP
+# This Is Use In Error Page When Player Type URL In Browser Instead Of Typing It In Eaglercraft
+# Leave Blank To Default To Domain Name Of The Web Page They're Opening And Change https:// Or http:// To wss:// Or ws://
+advertised_ip = "wss://play.example.com"
+
+# Advertised Name
+# This Is Use In Error Page When Player Type URL In Browser Instead Of Typing It In Eaglercraft
+# Leave Blank To Use "ECraftXProxy" Or Enter Something To Use Your Server Name
+advertised_name = "Example Server"
+
 # Minecraft backend.
 backend_addr = "127.0.0.1:25565"
 # Hostname sent in the Minecraft handshake; used by Velocity/host-based routing.

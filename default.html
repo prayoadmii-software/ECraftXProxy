@@ -1,0 +1,160 @@
+
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>Eaglercraft Needed</title>
+        {{SERVER_ICON_FAVICON}}
+
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+        <style>
+            * {
+                box-sizing: border-box;
+            }
+
+            html, body {
+                margin: 0;
+                min-height: 100%;
+                background-color: #000512;
+                overflow: hidden;
+                font-family: Arial, sans-serif;
+                color: #ffffff;
+            }
+
+            body {
+                min-height: 100vh;
+                position: relative;
+            }
+
+            body::before {
+                content: "";
+                position: fixed;
+                width: 80vw;
+                height: 80vh;
+                top: 50%;
+                left: 50%;
+                transform: translate(-50%, -50%);
+
+                background: radial-gradient(
+                    ellipse,
+                    rgba(43, 88, 221, 0.55) 0%,
+                    rgba(53, 100, 252, 0.3) 35%,
+                    rgba(10, 25, 80, 0.1) 60%,
+                    transparent 75%
+                );
+
+                filter: blur(70px);
+                pointer-events: none;
+                z-index: 0;
+            }
+
+            main {
+                position: relative;
+                z-index: 1;
+                min-height: 100vh;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 24px;
+            }
+
+            main > div {
+                width: 100%;
+                max-width: 650px;
+                text-align: center;
+            }
+
+            h2 {
+                font-size: clamp(24px, 4vw, 36px);
+                font-weight: 500;
+                margin-bottom: 20px;
+            }
+
+            main p {
+                color: #b8c0d4;
+                font-size: 16px;
+                line-height: 1.6;
+            }
+
+            .server-ip {
+                display: inline-block;
+                margin: 12px 0;
+                padding: 16px 32px;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 14px;
+                background: rgba(255, 255, 255, 0.07);
+                color: #ffffff;
+                font-size: 22px;
+                font-weight: 600;
+                letter-spacing: 0.5px;
+            }
+
+            .server-icon {
+                display: block;
+                width: 64px;
+                height: 64px;
+                margin: 0 auto 16px;
+                border-radius: 12px;
+            }
+
+            footer {
+                position: fixed;
+                bottom: 0;
+                left: 0;
+                width: 100%;
+                padding: 12px 20px;
+                text-align: center;
+                color: #737b8e;
+                font-size: 13px;
+                z-index: 1;
+            }
+
+            footer p {
+                margin: 5px 0;
+            }
+
+            footer a {
+                color: #929bb0;
+                text-decoration: none;
+            }
+
+            footer a:hover {
+                color: #ffffff;
+                text-decoration: underline;
+            }
+
+            @media (max-width: 480px) {
+                footer {
+                    font-size: 11px;
+                }
+
+                .server-ip {
+                    font-size: 18px;
+                }
+            }
+        </style>
+    </head>
+
+    <body>
+        <main>
+            <div>
+                {{SERVER_ICON_IMAGE}}
+
+                <h2>This Is Server IP Of <span>{{SERVER_NAME}}</span> Which Can Be Visit On Eaglercraft</h2>
+
+                <p>This Is Eaglercraft Server Please Open Eaglercraft And Enter Following IP</p>
+
+                <div class="server-ip">
+                    {{SERVER_ADDRESS}}
+                </div>
+
+                <p>And You Can Enjoy Playing On Server!</p>
+            </div>
+        </main>
+
+        <footer>
+            <p>This Server Is Using <a href="https://github.com/prayoadmii-software/ECraftXProxy" target="_blank" rel="noopener noreferrer">ECraftXProxy By PrayoadMii's Software</a></p>
+            <p>Thanks You Very Much For Leaving This Text Untouched!</p>
+        </footer>
+    </body>
+</html>
