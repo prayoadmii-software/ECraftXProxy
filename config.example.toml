@@ -6,6 +6,10 @@ backend_addr = "127.0.0.1:25565"
 # Hostname sent in the Minecraft handshake; used by Velocity/host-based routing.
 virtual_host = "play.example.com"
 
+# Copy the verification code requested by the official server-list website here,
+# restart the proxy, then continue verification on the website. The code is used once.
+server_verify_code = ""
+
 # Auto-select the highest Minecraft protocol offered by the client.
 # Set to a number (such as 776 or 777) to force one protocol.
 minecraft_protocol = -1

@@ -1,0 +1,5 @@
+# Command To Build App For Linux Arm64 (Raspberry Pi)
+# No Dev Tools Tutorial Here
+# This File Just Attached With Repository So I Don't Forgot The Command
+
+cargo build --release --target aarch64-unknown-linux-gnu
