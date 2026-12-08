@@ -20,10 +20,14 @@ use axum::{
 };
 use futures_util::SinkExt;
 use ipnet::IpNet;
+use sha1::{Digest, Sha1};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -58,6 +62,8 @@ struct AppState {
     listening_addr: SocketAddr,
     connections: Arc<Semaphore>,
     eagler_players: Arc<RwLock<HashMap<Uuid, ActiveEaglerPlayer>>>,
+    server_verify_code_hash: Option<String>,
+    server_verify_code_used: Arc<AtomicBool>,
 }
 
 struct ActiveEaglerPlayer {
@@ -128,11 +134,15 @@ enum Phase {
 }
 
 pub fn router(config: Arc<Config>, listening_addr: SocketAddr) -> Router {
+    let server_verify_code_hash = (!config.server_verify_code.is_empty())
+        .then(|| hash_server_verify_code(&config.server_verify_code));
     let state = AppState {
         connections: Arc::new(Semaphore::new(config.max_connections)),
         config,
         listening_addr,
         eagler_players: Arc::new(RwLock::new(HashMap::new())),
+        server_verify_code_hash,
+        server_verify_code_used: Arc::new(AtomicBool::new(false)),
     };
     Router::new()
         .route("/", any(websocket_handler))
@@ -558,6 +568,19 @@ async fn handle_connection(
                             debug!(%client, "ignoring text WebSocket message during gameplay");
                             continue;
                         }
+                        if let Some(expected_hash) = state.server_verify_code_hash.as_deref()
+                            && parse_server_verify_accept(text.as_str())
+                                .is_some_and(|code_hash| code_hash.eq_ignore_ascii_case(expected_hash))
+                            && state
+                                .server_verify_code_used
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            if let Err(error) = websocket.send(Message::Text("OK".into())).await {
+                                debug!(%client, %error, "failed to send server verification response");
+                            }
+                            break 'session;
+                        }
                         let Some(accept) = parse_motd_accept(text.as_str()) else {
                             debug!(%client, "ignoring unknown text WebSocket query");
                             break;
@@ -704,18 +727,34 @@ async fn handle_connection(
 }
 
 fn parse_motd_accept(text: &str) -> Option<&str> {
-    let text = text.trim();
-    let prefix = text.get(..7)?;
-    if !prefix.eq_ignore_ascii_case("Accept:") {
-        return None;
-    }
-    let accept = text.get(7..)?.trim();
+    let accept = parse_accept_query(text)?;
     let lower = accept.to_ascii_lowercase();
     if lower == "motd" || lower.starts_with("motd.") {
         Some(accept)
     } else {
         None
     }
+}
+
+fn parse_server_verify_accept(text: &str) -> Option<&str> {
+    if text.len() >= 128 {
+        return None;
+    }
+    parse_accept_query(text)
+}
+
+fn parse_accept_query(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let prefix = text.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("Accept:") {
+        return None;
+    }
+    let query = text.get(7..)?.trim();
+    (!query.is_empty()).then_some(query)
+}
+
+fn hash_server_verify_code(code: &str) -> String {
+    format!("{:x}", Sha1::digest(code.as_bytes()))
 }
 
 enum BackendLoginEvent {
@@ -1640,6 +1679,19 @@ mod tests {
     }
 
     #[test]
+    fn hashes_server_verify_code_as_lowercase_sha1() {
+        assert_eq!(
+            hash_server_verify_code("abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            parse_server_verify_accept("Accept: A9993E364706816ABA3E25717850C26C9CD0D89D"),
+            Some("A9993E364706816ABA3E25717850C26C9CD0D89D")
+        );
+        assert_eq!(parse_server_verify_accept(&"x".repeat(128)), None);
+    }
+
+    #[test]
     fn answers_v5_texture_requests_with_default_skin_and_cape() {
         let mut request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
         request.extend_from_slice(&[0; 16]);
@@ -2147,6 +2199,61 @@ mod tests {
         assert_eq!(response["data"]["players"], serde_json::json!(["Alex"]));
 
         backend_task.await.unwrap();
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn verifies_server_list_code_once() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let config = Arc::new(Config {
+            server_verify_code: "verification-code".to_owned(),
+            ..Config::default()
+        });
+        let app = router(config, proxy_addr);
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(
+                proxy_listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let query = |code: &str| format!("Accept: {code}");
+        let incorrect = query("incorrect");
+        let (mut websocket, _) = connect_async(format!("ws://{proxy_addr}/")).await.unwrap();
+        websocket
+            .send(ClientMessage::Text(incorrect.into()))
+            .await
+            .unwrap();
+        let response = timeout(Duration::from_secs(2), websocket.next())
+            .await
+            .unwrap();
+        assert!(!matches!(
+            response,
+            Some(Ok(ClientMessage::Text(text))) if text == "OK"
+        ));
+
+        let code_hash = hash_server_verify_code("verification-code");
+        for expected_ok in [true, false] {
+            let (mut websocket, _) = connect_async(format!("ws://{proxy_addr}/")).await.unwrap();
+            websocket
+                .send(ClientMessage::Text(query(&code_hash).into()))
+                .await
+                .unwrap();
+            let response = timeout(Duration::from_secs(2), websocket.next())
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(
+                    response,
+                    Some(Ok(ClientMessage::Text(text))) if text == "OK"
+                ),
+                expected_ok
+            );
+        }
+
         proxy_task.abort();
     }
 }

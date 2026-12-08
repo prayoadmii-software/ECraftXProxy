@@ -17,6 +17,7 @@ pub struct Config {
     pub listen_addr: String,
     pub backend_addr: String,
     pub virtual_host: String,
+    pub server_verify_code: String,
     pub minecraft_protocol: i32,
     pub protocol_routes: HashMap<String, i32>,
     pub proxy_protocol: bool,
@@ -35,6 +36,7 @@ impl Default for Config {
             listen_addr: "0.0.0.0:8081".to_owned(),
             backend_addr: "127.0.0.1:25565".to_owned(),
             virtual_host: "localhost".to_owned(),
+            server_verify_code: String::new(),
             minecraft_protocol: -1,
             protocol_routes: HashMap::from([("/26.2".to_owned(), 776), ("/26.3".to_owned(), 777)]),
             proxy_protocol: true,
@@ -71,6 +73,11 @@ impl Config {
             || self.virtual_host.chars().any(char::is_control)
         {
             bail!("virtual_host must be 1-255 characters without control characters");
+        }
+        if !self.server_verify_code.is_ascii()
+            || self.server_verify_code.chars().any(char::is_control)
+        {
+            bail!("server_verify_code must contain ASCII characters without control characters");
         }
         if self.minecraft_protocol != -1
             && !(1..=u16::MAX as i32).contains(&self.minecraft_protocol)
@@ -132,6 +139,18 @@ mod tests {
     fn parses_proxy_protocol_versions() {
         let config: Config = toml::from_str("proxy_protocol_version = \"v2\"").unwrap();
         assert_eq!(config.proxy_protocol_version, ProxyProtocolVersion::V2);
+    }
+
+    #[test]
+    fn parses_server_verify_code() {
+        let config: Config = toml::from_str("server_verify_code = \"verification-code\"").unwrap();
+        assert_eq!(config.server_verify_code, "verification-code");
+        Config {
+            server_verify_code: "verification-code\n".to_owned(),
+            ..Config::default()
+        }
+        .validate()
+        .unwrap_err();
     }
 
     #[test]
