@@ -43,7 +43,7 @@ impl Default for Config {
             server_verify_code: String::new(),
             minecraft_protocol: -1,
             protocol_routes: HashMap::from([("/26.2".to_owned(), 776), ("/26.3".to_owned(), 777)]),
-            proxy_protocol: true,
+            proxy_protocol: false,
             proxy_protocol_version: ProxyProtocolVersion::default(),
             proxy_destination: None,
             cloudflare_real_ip_header: true,
@@ -149,6 +149,17 @@ mod tests {
     fn parses_proxy_protocol_versions() {
         let config: Config = toml::from_str("proxy_protocol_version = \"v2\"").unwrap();
         assert_eq!(config.proxy_protocol_version, ProxyProtocolVersion::V2);
+    }
+
+    #[test]
+    fn proxy_protocol_is_disabled_when_omitted() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(!config.proxy_protocol);
+        assert!(
+            toml::from_str::<Config>("proxy_protocol = true")
+                .unwrap()
+                .proxy_protocol
+        );
     }
 
     #[test]

@@ -466,6 +466,7 @@ async fn handle_connection(
     let mut profile_data_keys = HashSet::new();
     let (voice_sender, mut voice_receiver) = mpsc::channel(MAX_QUEUED_VOICE_PACKETS);
     let mut voice_allowed = false;
+    let mut eagler_login_finished = false;
 
     'session: loop {
         let mut read_buffer = [0u8; 16 * 1024];
@@ -482,6 +483,41 @@ async fn handle_connection(
                 match message {
                     Message::Binary(payload) => {
                         let payload = payload.as_ref();
+                        if matches!(phase, Phase::BackendLogin | Phase::Play)
+                            && !eagler_login_finished
+                            && selected_eagler_protocol.is_some()
+                        {
+                            if payload == [0x08] {
+                                eagler_login_finished = true;
+                                continue;
+                            }
+                            if selected_eagler_protocol == Some(5)
+                                && payload.first() == Some(&EAGLER_PROFILE_DATA_PACKET)
+                            {
+                                let Some(uuid) = active_eagler_uuid else {
+                                    break 'session;
+                                };
+                                let Some(textures) = player_textures.as_mut() else {
+                                    break 'session;
+                                };
+                                if let Err(error) = parse_eagler_v5_profile_data(
+                                    payload,
+                                    uuid,
+                                    textures,
+                                    &mut profile_data_keys,
+                                ) {
+                                    warn!(%client, %error, "dropping invalid Eagler profile data");
+                                    continue;
+                                }
+                                let mut players = state.eagler_players.write().await;
+                                if let Some(player) = players.get_mut(&uuid)
+                                    && player.session_id == session_id
+                                {
+                                    player.textures = textures.clone();
+                                }
+                                continue;
+                            }
+                        }
                         match phase {
                             Phase::ClientHandshake => {
                                 let protocol = match protocol::parse_client_protocol(
@@ -615,36 +651,7 @@ async fn handle_connection(
                                     }
                                 }
                             }
-                            Phase::BackendLogin => {
-                                // The Eagler login flow may send profile data while the
-                                // corresponding Java login is still in progress.
-                                if payload.first() == Some(&EAGLER_PROFILE_DATA_PACKET) {
-                                    if selected_eagler_protocol == Some(5) {
-                                        let Some(uuid) = active_eagler_uuid else {
-                                            break;
-                                        };
-                                        let Some(textures) = player_textures.as_mut() else {
-                                            break;
-                                        };
-                                        if let Err(error) = parse_eagler_v5_profile_data(
-                                            payload,
-                                            uuid,
-                                            textures,
-                                            &mut profile_data_keys,
-                                        ) {
-                                            warn!(%client, %error, "invalid Eagler profile data");
-                                            break 'session;
-                                        }
-                                        let mut players = state.eagler_players.write().await;
-                                        if let Some(player) = players.get_mut(&uuid)
-                                            && player.session_id == session_id
-                                        {
-                                            player.textures = textures.clone();
-                                        }
-                                    }
-                                    continue;
-                                }
-                            }
+                            Phase::BackendLogin => {}
                             Phase::Play => {
                                 if selected_eagler_protocol == Some(5)
                                     && payload.first() == Some(&EAGLER_INJECTED_MESSAGE_MARKER)
@@ -2181,6 +2188,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(packet.data, vec![0x13, 0x07]);
+            let client_packet = read_frame(&mut backend).await;
+            let mut packet_buffer = frame_packet(client_packet);
+            let packet = next_backend_packet(&mut packet_buffer, Some(256))
+                .unwrap()
+                .unwrap();
+            assert_eq!(packet.data, vec![0x07, 0x00]);
             let mut unexpected_data = [0];
             assert!(
                 timeout(
@@ -2198,6 +2211,7 @@ mod tests {
         let config = Arc::new(Config {
             listen_addr: proxy_addr.to_string(),
             backend_addr: backend_addr.to_string(),
+            proxy_protocol: true,
             proxy_destination: Some(proxy_addr),
             trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
             ..Config::default()
@@ -2233,8 +2247,29 @@ mod tests {
         let play = websocket.next().await.unwrap().unwrap().into_data();
         assert_eq!(play.as_ref(), &[0x26, 0x01]);
 
+        let mut profile_data = vec![EAGLER_PROFILE_DATA_PACKET, 1, 4];
+        profile_data.extend_from_slice(b"test");
+        profile_data.extend_from_slice(&0u16.to_be_bytes());
+        websocket
+            .send(ClientMessage::Binary(
+                vec![0x07, 1, 1, b'x', 0, 2, 0xaa].into(),
+            ))
+            .await
+            .unwrap();
+        websocket
+            .send(ClientMessage::Binary(profile_data.into()))
+            .await
+            .unwrap();
+        websocket
+            .send(ClientMessage::Binary(vec![0x08].into()))
+            .await
+            .unwrap();
         websocket
             .send(ClientMessage::Binary(vec![0x13, 0x07].into()))
+            .await
+            .unwrap();
+        websocket
+            .send(ClientMessage::Binary(vec![0x07, 0x00].into()))
             .await
             .unwrap();
         let mut texture_request = vec![EAGLER_INJECTED_MESSAGE_MARKER, 0x03, 0x07];
@@ -2363,6 +2398,7 @@ mod tests {
         let config = Arc::new(Config {
             listen_addr: proxy_addr.to_string(),
             backend_addr: backend_addr.to_string(),
+            proxy_protocol: true,
             proxy_destination: Some(proxy_addr),
             trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
             ..Config::default()
