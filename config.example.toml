@@ -32,7 +32,7 @@ protocol_routes = {
     "/26.4" = 778
 }
 
-# Backend must be configured to accept HAProxy PROXY protocol.
+# Only enable this if the backend is configured to accept HAProxy PROXY protocol.
 proxy_protocol = false
 # Match the format enabled by the backend: "v1" (text) or "v2" (binary).
 proxy_protocol_version = "v2"
@@ -44,7 +44,10 @@ proxy_protocol_version = "v2"
 
 # CF-Connecting-IP is honored only when the TCP peer matches trusted_proxies.
 cloudflare_real_ip_header = false
-trusted_proxies = ["127.0.0.1/32", "::1/128"]
+trusted_proxies = [
+    "127.0.0.1/32",
+    "::1/128"
+]
 
 max_connections = 1024
 

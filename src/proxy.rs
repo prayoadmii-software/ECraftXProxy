@@ -2198,6 +2198,7 @@ mod tests {
         let config = Arc::new(Config {
             listen_addr: proxy_addr.to_string(),
             backend_addr: backend_addr.to_string(),
+            proxy_protocol: true,
             proxy_destination: Some(proxy_addr),
             trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
             ..Config::default()
@@ -2363,6 +2364,7 @@ mod tests {
         let config = Arc::new(Config {
             listen_addr: proxy_addr.to_string(),
             backend_addr: backend_addr.to_string(),
+            proxy_protocol: true,
             proxy_destination: Some(proxy_addr),
             trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
             ..Config::default()
