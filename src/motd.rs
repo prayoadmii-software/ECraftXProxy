@@ -209,6 +209,12 @@ fn append_component_text(component: &Value, out: &mut String) {
     append_component(component, LegacyStyle::default(), out, &mut current_style);
 }
 
+pub(crate) fn component_to_legacy(component: &Value) -> String {
+    let mut text = String::new();
+    append_component_text(component, &mut text);
+    text
+}
+
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct LegacyStyle {
     color: Option<char>,

@@ -285,6 +285,13 @@ pub fn parse_status_response(body: &[u8]) -> Result<Value> {
     Ok(serde_json::from_str(&status_json)?)
 }
 
+pub fn parse_login_disconnect(body: &[u8]) -> Result<String> {
+    let mut cursor = Cursor::new(body);
+    let reason = cursor.read_mc_string(MAX_PACKET_SIZE)?;
+    cursor.finish()?;
+    Ok(reason)
+}
+
 pub fn minecraft_login_start(protocol: u16, username: &str) -> Vec<u8> {
     let mut packet = vec![0x00];
     write_mc_string(&mut packet, username);
@@ -696,6 +703,15 @@ mod tests {
         let parsed = parse_status_response(&packet).unwrap();
         assert_eq!(parsed["description"], "Hello");
         assert_eq!(parsed["players"]["online"], 2);
+    }
+
+    #[test]
+    fn reads_backend_login_disconnect_reason() {
+        let reason = r#"{"text":"This server is full"}"#;
+        let mut body = Vec::new();
+        write_mc_string(&mut body, reason);
+        assert_eq!(parse_login_disconnect(&body).unwrap(), reason);
+        assert!(parse_login_disconnect(&[1]).is_err());
     }
 
     #[test]

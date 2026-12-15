@@ -829,6 +829,21 @@ async fn handle_connection(
                             .await
                             {
                                 Ok(BackendLoginEvent::Continue) => {}
+                                Ok(BackendLoginEvent::Rejected(reason)) => {
+                                    warn!(
+                                        %client,
+                                        %reason,
+                                        "Minecraft backend rejected login"
+                                    );
+                                    let eagler_protocol = selected_eagler_protocol;
+                                    let reason = backend_disconnect_message(&reason);
+                                    let _ = send_binary(
+                                        &mut websocket,
+                                        server_error(&reason, eagler_protocol),
+                                    )
+                                    .await;
+                                    break 'session;
+                                }
                                 Ok(BackendLoginEvent::Success) => {
                                     if send_binary(
                                         &mut websocket,
@@ -918,6 +933,7 @@ fn hash_server_verify_code(code: &str) -> String {
 
 enum BackendLoginEvent {
     Continue,
+    Rejected(String),
     Success,
 }
 
@@ -928,7 +944,11 @@ async fn handle_backend_login_packet(
     backend_writer: Option<&mut OwnedWriteHalf>,
 ) -> Result<BackendLoginEvent> {
     match packet.id {
-        0x00 => bail!("backend rejected the login"),
+        0x00 => {
+            let reason = protocol::parse_login_disconnect(&packet.body)
+                .context("backend rejected the login with an invalid disconnect reason")?;
+            Ok(BackendLoginEvent::Rejected(reason))
+        }
         0x01 => bail!("online-mode encryption is not supported"),
         0x02 => {
             if minecraft_protocol >= 764 {
@@ -957,6 +977,14 @@ async fn handle_backend_login_packet(
         }
         _ => Ok(BackendLoginEvent::Continue),
     }
+}
+
+fn backend_disconnect_message(reason: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(reason)
+        .ok()
+        .map(|component| motd::component_to_legacy(&component))
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| reason.to_owned())
 }
 
 async fn connect_backend(
@@ -1795,6 +1823,21 @@ mod tests {
         assert_eq!(
             proxy_protocol_header(source, destination, ProxyProtocolVersion::V1),
             b"PROXY TCP4 192.0.2.1 198.51.100.4 43210 8081\r\n"
+        );
+    }
+
+    #[test]
+    fn formats_backend_login_disconnect_for_eagler() {
+        let reason = r#"{"text":"Invalid Version, please use 26.4","color":"red"}"#;
+        let message = backend_disconnect_message(reason);
+        assert_eq!(message, "§r§cInvalid Version, please use 26.4");
+
+        let packet = server_error(&message, Some(5));
+        assert_eq!(&packet[..4], &[0xff, 0x08, 0, message.len() as u8]);
+        assert_eq!(&packet[4..], message.as_bytes());
+        assert_eq!(
+            backend_disconnect_message("Backend denied login"),
+            "Backend denied login"
         );
     }
 
