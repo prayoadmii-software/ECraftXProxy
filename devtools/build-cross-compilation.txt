@@ -1,0 +1,6 @@
+# Command To Build App For Linux Other Platforms
+# No Dev Tools Install Tutorial Here
+# This File Just Attached With Repository So I Don't Forgot The Command
+
+Linux Arm64 (aarch64) -> cargo build --release --target aarch64-unknown-linux-gnu
+Windows x86_x64 -> cargo build --release --target x86_64-pc-windows-gnu
