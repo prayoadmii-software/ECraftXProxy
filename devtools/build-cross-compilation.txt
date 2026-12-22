@@ -1,6 +1,11 @@
-# Command To Build App For Linux Other Platforms
-# No Dev Tools Install Tutorial Here
-# This File Just Attached With Repository So I Don't Forgot The Command
+How To Build App For Other Platforms
 
-Linux Arm64 (aarch64) -> cargo build --release --target aarch64-unknown-linux-gnu
-Windows x86_x64 -> cargo build --release --target x86_64-pc-windows-gnu
+Linux arm64 (aarch64)
+Support And Tested By Us: Raspberry Pi
+Requirements: Install gcc-aarch64-linux-gnu With "sudo apt install gcc-aarch64-linux-gnu"
+Command: cargo build --release --target aarch64-unknown-linux-gnu
+
+Windows x86_64
+Support And Tested By Us: Wine
+Requirements: Install mingw-w64 With "sudo apt install mingw-w64"
+Command: cargo build --release --target x86_64-pc-windows-gnu
