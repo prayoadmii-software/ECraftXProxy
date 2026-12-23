@@ -1,0 +1,61 @@
+name: Build App
+
+on:
+  push:
+    branches:
+      - "main"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Update Runner
+        run: sudo apt update
+
+      - name: Install Linux aarch64 Builder
+        run: yes | sudo apt install gcc-aarch64-linux-gnu -y
+      
+      - name: Install Windows x86_64 Builder
+        run: yes | sudo apt install mingw-w64 -y
+
+      - name: Install Rust Targets
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          rustup target add x86_64-pc-windows-gnu
+      
+      - name: Check
+        run: cargo check --all-targets
+
+      - name: Build Linux x86_64
+        run: cargo build --release
+
+      - name: Build Linux aarch64
+        run: cargo build --release --target aarch64-unknown-linux-gnu
+
+      - name: Build Windows x86_64
+        run: cargo build --release --target x86_64-pc-windows-gnu
+
+      - name: Test
+        run: cargo test --all-targets
+
+      - name: Upload Build
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-artifact
+          path: |
+            target/release/
+            target/aarch64-unknown-linux-gnu/release/
+            target/x86_64-pc-windows-gnu/release/
