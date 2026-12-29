@@ -40,8 +40,21 @@
 
 **Build Command (You May Wish To Run `cargo clean` First For Full Build)**
 
+**See `devtools/build-cross-compilation.txt` If You're On Linux x86_64 And Want To Build For Windows/Linux aarch64**
+
 ```sh
 cargo build --release
 ```
 
 **Output File Should Be In `target/release`**
+
+---
+
+## **Special Thanks**
+
+- **[lax1dude/eaglerxserver](https://github.com/lax1dude/eaglerxserver) - Core Works Of This Proxy Count Skin And Voice Chat Support**
+- **[playit-cloud/playit-agent](https://github.com/playit-cloud/playit-agent) - HAProxy Headers Support**
+
+---
+
+**Most Scripts In This Project Are Written By AI But README Are Written By Real Human**
