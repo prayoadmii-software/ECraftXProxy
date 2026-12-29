@@ -21,15 +21,14 @@ virtual_host = "play.example.com"
 server_verify_code = ""
 
 # Auto-select the highest Minecraft protocol offered by the client.
-# Set to a number (such as 776 or 777) to force one protocol.
+# Set to a number (such as 778 or 779) to force one protocol.
 minecraft_protocol = -1
 
 # Optional protocol overrides. The root route auto-selects with -1; these paths
 # force a version if your backend needs different protocol handling.
 protocol_routes = {
-    "/26.2" = 776,
-    "/26.3" = 777,
-    "/26.4" = 778
+    "/26.4" = 778,
+    "/26.4.1" = 779
 }
 
 # Only enable this if the backend is configured to accept HAProxy PROXY protocol.
