@@ -928,7 +928,14 @@ fn parse_accept_query(text: &str) -> Option<&str> {
 }
 
 fn hash_server_verify_code(code: &str) -> String {
-    format!("{:x}", Sha1::digest(code.as_bytes()))
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha1::digest(code.as_bytes());
+    let mut hash = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hash.push(HEX[(byte >> 4) as usize] as char);
+        hash.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    hash
 }
 
 enum BackendLoginEvent {
