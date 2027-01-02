@@ -14,7 +14,8 @@ advertised_name = "Example Server"
 # Minecraft Backend Hostname Or IP Address And Port
 backend_addr = "127.0.0.1:25565"
 # Hostname Sent In The Minecraft Handshake Used By Velocity/Host-Based Routing
-virtual_host = "play.example.com"
+# Enter localhost If You Don't Need That
+virtual_host = "localhost"
 
 # Copy The Verification Code Requested By The Official Server-List Website (https://eaglercraft.com/) Here
 # Restart The Proxy Then Continue Verification On The Website The Code Is Used Once
