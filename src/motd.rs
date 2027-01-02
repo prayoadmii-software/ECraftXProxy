@@ -76,13 +76,10 @@ async fn query_backend_inner(
     minecraft_protocol: u16,
     accept: &str,
 ) -> Result<Option<(String, Option<Vec<u8>>)>> {
-    let backend_addr = config
-        .backend_addr
-        .parse::<SocketAddr>()
-        .context("invalid backend_addr")?;
-    let mut stream = TcpStream::connect(backend_addr)
+    let backend_port = config.backend_port()?;
+    let mut stream = TcpStream::connect(config.backend_addr.as_str())
         .await
-        .with_context(|| format!("cannot connect to Minecraft backend {backend_addr}"))?;
+        .with_context(|| format!("cannot connect to Minecraft backend {}", config.backend_addr))?;
 
     if config.proxy_protocol {
         stream
@@ -98,7 +95,7 @@ async fn query_backend_inner(
         .write_all(&protocol::minecraft_status_handshake(
             minecraft_protocol,
             &config.virtual_host,
-            backend_addr.port(),
+            backend_port,
         ))
         .await
         .context("failed to send Minecraft status handshake")?;

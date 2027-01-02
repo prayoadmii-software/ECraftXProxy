@@ -16,7 +16,7 @@
 ## **Features**
 
 - **HAProxy Protocol - Allow Your Server To Get Real Players IP Even The Proxy Run In The Same Machine [This May Help You Set That Up](https://playit.gg/support/proxy-protocol-velocity/)**
-- **Cloudflare Tunnel Support - Allow The Proxy To Know Player IP Even The Proxy Sit Behind Cloudflare Tunnel *(Only Support CF-Connecting-IP At This Time)***
+- **Real IP Header Support - Read A Configurable Header From Trusted Proxies (Defaults To `CF-Connecting-IP`)**
 - **Eaglercraft Players Skin Loading (Doesn't Sync With Vanilla Players Skin)**
 - **Eaglercraft Voice Chat Support (Don't Count With SimpleVoiceChat Mod Eaglercraft Use Different Voice Chat System)**
 - **Run As Systemd Service - You Can Setup And Run This As Systemd Config**
@@ -52,7 +52,7 @@ cargo build --release
 
 ## **Special Thanks**
 
-- **[lax1dude/eaglerxserver](https://github.com/lax1dude/eaglerxserver) - Core Works Of This Proxy Count Skin And Voice Chat Support**
+- **[lax1dude/eaglerxserver](https://github.com/lax1dude/eaglerxserver) - Core Works Of This Proxy Which Also Count Skin And Eaglercraft Voice Chat Support**
 - **[playit-cloud/playit-agent](https://github.com/playit-cloud/playit-agent) - HAProxy Headers Support**
 
 ---

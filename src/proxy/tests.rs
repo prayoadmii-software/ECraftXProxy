@@ -95,7 +95,7 @@ fn formats_backend_login_disconnect_for_eagler() {
 }
 
 #[test]
-fn cloudflare_header_is_only_trusted_from_configured_proxy() {
+fn configured_real_ip_header_is_only_trusted_from_configured_proxy() {
     let config = Config {
         trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
         ..Config::default()
@@ -113,7 +113,21 @@ fn cloudflare_header_is_only_trusted_from_configured_proxy() {
 }
 
 #[test]
-fn refuses_malformed_cloudflare_ip() {
+fn reads_a_custom_real_ip_header() {
+    let config = Config {
+        real_ip_header: "X-Real-IP".to_owned(),
+        ..Config::default()
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("x-real-ip", "203.0.113.7".parse().unwrap());
+    assert_eq!(
+        resolve_client("127.0.0.1:1234".parse().unwrap(), &headers, &config).unwrap(),
+        "203.0.113.7:1234".parse().unwrap()
+    );
+}
+
+#[test]
+fn refuses_malformed_real_ip_header_value() {
     let config = Config::default();
     let mut headers = HeaderMap::new();
     headers.insert(

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName};
 use ipnet::IpNet;
 use std::net::{IpAddr, SocketAddr};
 
@@ -11,17 +11,19 @@ pub(super) fn resolve_client(
     config: &Config,
 ) -> Result<SocketAddr> {
     let remote = normalize_socket_addr(remote);
-    if !config.cloudflare_real_ip_header || !trusted_address(remote.ip(), &config.trusted_proxies) {
+    if !config.enable_real_ip_header || !trusted_address(remote.ip(), &config.trusted_proxies) {
         return Ok(remote);
     }
-    let Some(value) = headers.get("cf-connecting-ip") else {
+    let header_name = HeaderName::from_bytes(config.real_ip_header.as_bytes())
+        .context("real_ip_header must be a valid HTTP header name")?;
+    let Some(value) = headers.get(header_name) else {
         return Ok(remote);
     };
     let ip = value
         .to_str()
-        .context("CF-Connecting-IP is not valid ASCII")?
+        .with_context(|| format!("{} is not valid ASCII", config.real_ip_header))?
         .parse::<IpAddr>()
-        .context("CF-Connecting-IP must contain one IP address")?;
+        .with_context(|| format!("{} must contain one IP address", config.real_ip_header))?;
     Ok(SocketAddr::new(ip, remote.port()))
 }
 

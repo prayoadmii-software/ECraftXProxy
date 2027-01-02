@@ -79,14 +79,10 @@ pub(super) async fn connect_backend(
     minecraft_protocol: u16,
     username: &str,
 ) -> Result<(OwnedReadHalf, OwnedWriteHalf)> {
-    let backend_addr = state
-        .config
-        .backend_addr
-        .parse::<SocketAddr>()
-        .context("invalid backend_addr")?;
-    let stream = tokio::net::TcpStream::connect(backend_addr)
+    let backend_port = state.config.backend_port()?;
+    let stream = tokio::net::TcpStream::connect(state.config.backend_addr.as_str())
         .await
-        .with_context(|| format!("cannot connect to backend {backend_addr}"))?;
+        .with_context(|| format!("cannot connect to backend {}", state.config.backend_addr))?;
     stream
         .set_nodelay(true)
         .context("cannot enable TCP_NODELAY")?;
@@ -106,7 +102,7 @@ pub(super) async fn connect_backend(
         .write_all(&minecraft_handshake(
             minecraft_protocol,
             &state.config.virtual_host,
-            backend_addr.port(),
+            backend_port,
         ))
         .await
         .context("failed to send Minecraft handshake")?;

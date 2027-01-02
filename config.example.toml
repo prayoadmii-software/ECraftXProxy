@@ -1,4 +1,4 @@
-# WebSocket listener for Eaglercraft clients.
+# WebSocket Listener For Eaglercraft Clients
 listen_addr = "0.0.0.0:29954"
 
 # Advertised IP
@@ -11,38 +11,39 @@ advertised_ip = "wss://play.example.com"
 # Leave Blank To Use "ECraftXProxy" Or Enter Something To Use Your Server Name
 advertised_name = "Example Server"
 
-# Minecraft backend.
+# Minecraft Backend Hostname Or IP Address And Port
 backend_addr = "127.0.0.1:25565"
-# Hostname sent in the Minecraft handshake; used by Velocity/host-based routing.
+# Hostname Sent In The Minecraft Handshake Used By Velocity/Host-Based Routing
 virtual_host = "play.example.com"
 
-# Copy the verification code requested by the official server-list website here,
-# restart the proxy, then continue verification on the website. The code is used once.
+# Copy The Verification Code Requested By The Official Server-List Website (https://eaglercraft.com/) Here
+# Restart The Proxy Then Continue Verification On The Website The Code Is Used Once
 server_verify_code = ""
 
-# Auto-select the highest Minecraft protocol offered by the client.
-# Set to a number (such as 778 or 779) to force one protocol.
+# Auto-Select The Highest Minecraft Protocol Offered By The Client
+# Set To A Number (Such As 778 Or 779) To Force One Protocol
 minecraft_protocol = -1
 
-# Optional protocol overrides. The root route auto-selects with -1; these paths
-# force a version if your backend needs different protocol handling.
+# Optional Protocol Overrides The Root Route Auto-Selects With -1
+# These Paths Force A Version If Your Backend Needs Different Protocol Handling
 protocol_routes = {
     "/26.4" = 778,
     "/26.4.1" = 779
 }
 
-# Only enable this if the backend is configured to accept HAProxy PROXY protocol.
+# Only Enable This If The Backend Is Configured To Accept HAProxy PROXY Protocol
 proxy_protocol = false
-# Match the format enabled by the backend: "v1" (text) or "v2" (binary).
+# Match The Format Enabled By The Backend: "v1" (Text) Or "v2" (Binary)
 proxy_protocol_version = "v2"
 
-# Address clients use to reach this WebSocket listener. Set this when
-# listen_addr binds to a wildcard address and the backend requires a routable
-# destination address in the PROXY header.
+# Address Clients Use To Reach This WebSocket Listener Set This When
+# listen_addr Binds To A Wildcard Address And The Backend Requires A Routable
+# Destination Address In The PROXY Header
 # proxy_destination = "203.0.113.10:8081"
 
-# CF-Connecting-IP is honored only when the TCP peer matches trusted_proxies.
-cloudflare_real_ip_header = false
+# Read This Header For Real IP Only When The TCP Peer Matches trusted_proxies
+enable_real_ip_header = false
+real_ip_header = "CF-Connecting-IP"
 trusted_proxies = [
     "127.0.0.1/32",
     "::1/128"
@@ -50,8 +51,8 @@ trusted_proxies = [
 
 max_connections = 1024
 
-# Eaglercraft V5 WebRTC signaling. Voice is opt-in and disabled by default.
-# Configure reachable STUN/TURN URLs for clients if needed. TURN credentials
-# use the EaglerXServer format: "turn:host:port;username;password".
+# Eaglercraft V5 WebRTC Signaling Voice Is Opt-In And Disabled By Default
+# Configure Reachable STUN/TURN URLs For Clients If Needed TURN Credentials
+# Use The EaglerXServer Format: "turn:host:port;username;password"
 voice_chat_enabled = false
 voice_ice_servers = []

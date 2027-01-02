@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use axum::http::{HeaderName, uri::Authority};
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::{collections::HashMap, fs, net::SocketAddr, path::Path};
@@ -25,7 +26,8 @@ pub struct Config {
     pub proxy_protocol: bool,
     pub proxy_protocol_version: ProxyProtocolVersion,
     pub proxy_destination: Option<SocketAddr>,
-    pub cloudflare_real_ip_header: bool,
+    pub enable_real_ip_header: bool,
+    pub real_ip_header: String,
     pub trusted_proxies: Vec<IpNet>,
     pub max_connections: usize,
     pub voice_chat_enabled: bool,
@@ -46,7 +48,8 @@ impl Default for Config {
             proxy_protocol: false,
             proxy_protocol_version: ProxyProtocolVersion::default(),
             proxy_destination: None,
-            cloudflare_real_ip_header: true,
+            enable_real_ip_header: true,
+            real_ip_header: "CF-Connecting-IP".to_owned(),
             trusted_proxies: vec!["127.0.0.1/32".parse().unwrap(), "::1/128".parse().unwrap()],
             max_connections: 1024,
             voice_chat_enabled: false,
@@ -67,7 +70,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.listen_addr.parse::<SocketAddr>().context("listen_addr must be a socket address such as 0.0.0.0:8081")?;
-        self.backend_addr.parse::<SocketAddr>().context("backend_addr must be a socket address such as 127.0.0.1:25565")?;
+        self.backend_port()?;
 
         if self.advertised_ip.len() > 2048 || self.advertised_ip.chars().any(char::is_control) {
             bail!("advertised_ip must be no more than 2048 characters without control characters");
@@ -87,6 +90,9 @@ impl Config {
         {
             bail!("server_verify_code must contain ASCII characters without control characters");
         }
+
+        HeaderName::from_bytes(self.real_ip_header.as_bytes())
+            .context("real_ip_header must be a valid HTTP header name")?;
 
         if self.minecraft_protocol != -1
             && !(1..=u16::MAX as i32).contains(&self.minecraft_protocol)
@@ -120,6 +126,19 @@ impl Config {
 
         Ok(())
     }
+
+    pub fn backend_port(&self) -> Result<u16> {
+        let authority = self
+            .backend_addr
+            .parse::<Authority>()
+            .context("backend_addr must be a hostname or IP address with a port, such as example.com:25565")?;
+        if authority.host().is_empty() || authority.as_str().contains('@') {
+            bail!("backend_addr must be a hostname or IP address with a port, such as example.com:25565");
+        }
+        authority
+            .port_u16()
+            .context("backend_addr must include a valid port from 0 to 65535")
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +148,31 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn validates_backend_hostnames_and_ip_addresses() {
+        for backend_addr in [
+            "example.com:25565",
+            "127.0.0.1:25565",
+            "[::1]:25565",
+        ] {
+            Config {
+                backend_addr: backend_addr.to_owned(),
+                ..Config::default()
+            }
+            .validate()
+            .unwrap();
+        }
+
+        for backend_addr in ["example.com", "example.com:not-a-port", "user@example.com:25565"] {
+            Config {
+                backend_addr: backend_addr.to_owned(),
+                ..Config::default()
+            }
+            .validate()
+            .unwrap_err();
+        }
     }
 
     #[test]
@@ -154,6 +198,20 @@ mod tests {
         let config: Config = toml::from_str("proxy_protocol_version = \"v2\"").unwrap();
 
         assert_eq!(config.proxy_protocol_version, ProxyProtocolVersion::V2);
+    }
+
+    #[test]
+    fn real_ip_header_defaults_to_cloudflare_header_and_must_be_valid() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.real_ip_header, "CF-Connecting-IP");
+        config.validate().unwrap();
+
+        Config {
+            real_ip_header: "invalid header".to_owned(),
+            ..Config::default()
+        }
+        .validate()
+        .unwrap_err();
     }
 
     #[test]
