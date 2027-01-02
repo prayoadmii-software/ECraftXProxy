@@ -32,7 +32,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args_os().len() == 1 {
+    if std::env::args_os().len() == 1 && !PathBuf::from("config.toml").is_file() {
         let mut command = Args::command();
 
         command.print_help()?;
