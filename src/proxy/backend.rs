@@ -22,6 +22,29 @@ pub(super) enum BackendLoginEvent {
     Success,
 }
 
+fn play_disconnect_packet_id(minecraft_protocol: u16) -> i32 {
+    match minecraft_protocol {
+        47 => 0x40,
+        107 | 210 | 315 | 340 | 393 | 401 | 477 | 575 | 578 | 735 | 736 | 751 | 753 | 754 | 755
+        | 756 | 757 | 758 | 759 => 0x1a,
+        760 | 761 | 762 | 763 => 0x17,
+        764 | 765 => 0x1b,
+        766 => 0x72,
+        _ => -1,
+    }
+}
+
+pub(super) fn parse_play_disconnect(
+    packet: &crate::protocol::BackendPacket,
+    minecraft_protocol: u16,
+) -> Option<String> {
+    if packet.id != play_disconnect_packet_id(minecraft_protocol) {
+        return None;
+    }
+    let reason = protocol::parse_login_disconnect(&packet.body).ok()?;
+    Some(backend_disconnect_message(&reason))
+}
+
 pub(super) async fn handle_backend_login_packet(
     packet: BackendPacket,
     compression_threshold: &mut Option<usize>,

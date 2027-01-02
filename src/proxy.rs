@@ -49,7 +49,7 @@ mod voice;
 
 use backend::{
     BackendLoginEvent, backend_disconnect_message, connect_backend, handle_backend_login_packet,
-    send_binary,
+    parse_play_disconnect, send_binary,
 };
 #[cfg(test)]
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -193,10 +193,15 @@ async fn handle_connection(
     configured_protocol: i32,
     _permit: OwnedSemaphorePermit,
 ) {
+    info!("Player ({}) Connected To Proxy", client);
     let mut phase = Phase::ClientHandshake;
     let mut selected_protocol = None;
     let mut selected_eagler_protocol = None;
     let mut selected_auth_username = None;
+    let mut backend_connected = false;
+    let mut backend_disconnect_reason = None::<String>;
+    let mut backend_disconnect_logged = false;
+    let mut proxy_disconnect_reason = None::<String>;
     let mut backend_reader: Option<OwnedReadHalf> = None;
     let mut backend_writer: Option<OwnedWriteHalf> = None;
     let mut backend_buffer = Vec::new();
@@ -213,11 +218,15 @@ async fn handle_connection(
         let mut read_buffer = [0u8; 16 * 1024];
         tokio::select! {
             client_message = websocket.recv() => {
-                let Some(message) = client_message else { break };
+                let Some(message) = client_message else {
+                    proxy_disconnect_reason.get_or_insert_with(|| "Disconnect".to_owned());
+                    break;
+                };
                 let message = match message {
                     Ok(message) => message,
                     Err(error) => {
                         debug!(%client, %error, "WebSocket read failed");
+                        proxy_disconnect_reason = Some(error.to_string());
                         break;
                     }
                 };
@@ -375,8 +384,9 @@ async fn handle_connection(
                                     Ok((reader, writer)) => {
                                         backend_reader = Some(reader);
                                         backend_writer = Some(writer);
+                                        backend_connected = true;
                                         phase = Phase::BackendLogin;
-                                        info!(%client, %username, minecraft_protocol, "connected to Minecraft backend");
+                                        info!("Player ({}) Connected To Backend", client);
                                     }
                                     Err(error) => {
                                         warn!(%client, %error, "failed to connect to Minecraft backend");
@@ -461,7 +471,13 @@ async fn handle_connection(
                             break;
                         }
                     }
-                    Message::Close(_) => break,
+                    Message::Close(frame) => {
+                        proxy_disconnect_reason = frame
+                            .map(|close| close.reason.to_string())
+                            .filter(|reason| !reason.is_empty())
+                            .or_else(|| Some("Disconnect".to_owned()));
+                        break;
+                    }
                     Message::Pong(_) => {}
                     Message::Text(text) => {
                         if phase != Phase::ClientHandshake {
@@ -535,10 +551,15 @@ async fn handle_connection(
                 }
             } => {
                 let count = match backend_read {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        backend_disconnect_reason
+                            .get_or_insert_with(|| "Disconnect".to_owned());
+                        break;
+                    }
                     Ok(count) => count,
                     Err(error) => {
                         debug!(%client, %error, "Minecraft backend read failed");
+                        backend_disconnect_reason = Some(error.to_string());
                         break;
                     }
                 };
@@ -578,6 +599,13 @@ async fn handle_connection(
                                     );
                                     let eagler_protocol = selected_eagler_protocol;
                                     let reason = backend_disconnect_message(&reason);
+                                    backend_disconnect_reason = Some(reason.clone());
+                                    info!(
+                                        "Player ({}) Disconnected From Backend With Reason: {}",
+                                        client,
+                                        reason
+                                    );
+                                    backend_disconnect_logged = true;
                                     let _ = send_binary(
                                         &mut websocket,
                                         server_error(&reason, eagler_protocol),
@@ -621,6 +649,19 @@ async fn handle_connection(
                             }
                         }
                         Phase::Play => {
+                            if let Some(reason) = selected_protocol
+                                .and_then(|protocol| parse_play_disconnect(&packet, protocol))
+                            {
+                                backend_disconnect_reason = Some(reason.clone());
+                                if !backend_disconnect_logged {
+                                    info!(
+                                        "Player ({}) Disconnected From Backend With Reason: {}",
+                                        client,
+                                        reason
+                                    );
+                                    backend_disconnect_logged = true;
+                                }
+                            }
                             if send_binary(&mut websocket, packet.data).await.is_err() {
                                 break 'session;
                             }
@@ -638,6 +679,18 @@ async fn handle_connection(
         let mut players = state.eagler_players.write().await;
         remove_active_eagler_player(&mut players, uuid, session_id);
     }
+    if backend_connected && !backend_disconnect_logged {
+        let reason = backend_disconnect_reason.as_deref().unwrap_or("Disconnect");
+        info!(
+            "Player ({}) Disconnected From Backend With Reason: {}",
+            client, reason
+        );
+    }
+    let reason = proxy_disconnect_reason.as_deref().unwrap_or("Disconnect");
+    info!(
+        "Player ({}) Disconnected From Proxy With Reason: {}",
+        client, reason
+    );
     let _ = websocket.close().await;
 }
 
